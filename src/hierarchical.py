@@ -293,9 +293,19 @@ def run_coarse_fugw(
             M, Cx, Cy, wx, wy, alpha=alpha, max_iter=max_iter,
         )
     else:
-        # reg_marginals controls how much marginal relaxation is allowed (lower = more mass can be dropped)
         pi_samp, pi_feat = fused_unbalanced_gromov_wasserstein(
-            Cx=Cx, Cy=Cy, wx=wx, wy=wy, M=M, alpha=alpha, reg_marginals=reg_m, max_iter=max_iter, max_iter_ot=max_iter_ot
+            Cx=Cx,
+            Cy=Cy,
+            wx=wx,
+            wy=wy,
+            M=M,
+            alpha=alpha,
+            reg_marginals=reg_m,
+            epsilon=0.0,
+            divergence="kl",
+            unbalanced_solver="mm",
+            max_iter=max_iter,
+            max_iter_ot=max_iter_ot,
         )
 
     return nx.to_numpy(pi_samp)
