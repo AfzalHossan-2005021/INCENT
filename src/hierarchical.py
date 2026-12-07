@@ -253,7 +253,7 @@ def compute_cluster_structural_matrix(centroids):
 
 
 def run_coarse_fugw(
-    M_cluster, C_A, C_B, p_A, p_B, alpha=0.5, reg_m=1.0, balanced=False,
+    M_cluster, C_A, C_B, p_A, p_B, alpha=1.0, reg_m=1.0, balanced=False,
     max_iter=10000, max_iter_ot=5000, use_gpu=False,
 ):
     """
