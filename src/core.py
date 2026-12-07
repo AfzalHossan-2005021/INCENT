@@ -296,10 +296,10 @@ def hierarchical_pairwise_align(
     sliceA: AnnData,
     sliceB: AnnData,
     alpha: float = 0.5,
-    beta: float = 0.5,
-    gamma: float = 0.25,
-    alpha_cluster: float = 0.5,
-    delta: float = 0.5,
+    beta: float = 0.1,
+    gamma: float = 0.5,
+    alpha_cluster: float = 1.0,
+    delta: float = 0.75,
     reg_m: float = DEFAULT_REG_M,
     balanced: bool = False,
     numItermax: int = 100000,
@@ -751,9 +751,9 @@ def align_multiple_slices(
 def pairwise_align(
     sliceA: AnnData,
     sliceB: AnnData,
-    alpha: float,
-    beta: float,
-    gamma: float,
+    alpha: float = 0.5,
+    beta: float = 0.1,
+    gamma: float = 0.5,
     radius: Optional[float] = None,
     use_rep: Optional[str] = None,
     G_init = None,
@@ -775,9 +775,15 @@ def pairwise_align(
     Args:
         sliceA: Slice A to align.
         sliceB: Slice B to align.
-        alpha:  weight for spatial distance
-        gamma: weight for gene expression distance (JSD)
-        beta: weight for cell type one hot encoding
+        alpha:
+            Fine-scale balanced-FGW structural weight. The linear feature
+            cost receives weight (1 - alpha).
+        beta:
+            Cell-type mismatch weight within the fine-scale linear feature cost.
+        gamma:
+            Neighborhood-dissimilarity weight within the fine-scale linear
+            feature cost. Gene-expression cosine distance receives weight
+            (1 - beta - gamma).
         radius: radius for cellular neighborhood
 
         dissimilarity: Expression dissimilarity measure: ``'kl'`` or ``'euclidean'``.

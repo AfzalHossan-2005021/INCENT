@@ -177,7 +177,7 @@ def build_slice_cluster_cache(
     )
 
 
-def compute_cluster_feature_costs(mu_expr_A, mu_struct_A, mu_expr_B, mu_struct_B, delta=0.5, nx=None):
+def compute_cluster_feature_costs(mu_expr_A, mu_struct_A, mu_expr_B, mu_struct_B, delta=0.75, nx=None):
     """
     Compute inter-cluster cost matrix M_cluster between two slices.
 
