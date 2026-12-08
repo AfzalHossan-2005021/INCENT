@@ -247,7 +247,8 @@ def _cluster_lifted_g_init(
 
 def _align_full_slices_with_cluster_prior(
     sliceA, sliceB, labelsA, labelsB, Pi_cluster, centroidsA, centroidsB,
-    *, alpha, beta, gamma, numItermax, use_gpu, spatial_key, verbose, **kwargs
+    *, alpha, beta, gamma, numItermax, use_gpu, spatial_key, verbose,
+    use_cluster_warm_start=True, **kwargs
 ):
     """
     "w/o shared-region detection" ablation path.
@@ -270,10 +271,12 @@ def _align_full_slices_with_cluster_prior(
     sigma_A_clust = _per_cluster_spatial_sigma(coords_A_orig, centroidsA, labelsA, Pi_cluster.shape[0])
     sigma_B_clust = _per_cluster_spatial_sigma(coords_B_orig, centroidsB, labelsB, Pi_cluster.shape[1])
 
-    G_init_full = _cluster_lifted_g_init(
-        coords_A_orig, coords_B_orig, centroidsA, centroidsB,
-        sigma_A_clust, sigma_B_clust, Pi_cluster, nx_coarse,
-    )
+    G_init_full = None
+    if use_cluster_warm_start:
+        G_init_full = _cluster_lifted_g_init(
+            coords_A_orig, coords_B_orig, centroidsA, centroidsB,
+            sigma_A_clust, sigma_B_clust, Pi_cluster, nx_coarse,
+        )
 
     if verbose:
         print(f"--- [HOT] Executing Final Base OT on Full Slices (A: {sliceA.shape[0]}, B: {sliceB.shape[0]}) ---")
@@ -310,6 +313,8 @@ def hierarchical_pairwise_align(
     mesoregion_seed: int = 0,
     use_geometric_admissibility: bool = True,
     skip_shared_region_detection: bool = False,
+    use_cluster_warm_start: bool = True,
+    use_confidence_marginals: bool = True,
     spatial_key: str = "spatial",
     use_rep: str = "X_pca",
     label_key: str = "cell_type_annot",
@@ -367,6 +372,12 @@ def hierarchical_pairwise_align(
             final cell-level FGW is solved over the *full* cell sets of both
             slices with uniform marginals, instead of the detected shared
             region. Ablation: "w/o shared-region detection".
+        use_cluster_warm_start: When ``False``, initialize cell-level FGW
+            from the product of its marginals instead of the lifted coarse
+            coupling. Ablation: "w/o warm start".
+        use_confidence_marginals: When ``False``, use uniform cell marginals
+            inside the detected overlap footprint. Ablation:
+            "w/o confidence weighting".
 
     Returns the cell-level alignment pi.
     """
@@ -464,7 +475,8 @@ def hierarchical_pairwise_align(
         return _align_full_slices_with_cluster_prior(
             sliceA, sliceB, labelsA, labelsB, Pi_cluster, centroidsA, centroidsB,
             alpha=alpha, beta=beta, gamma=gamma, numItermax=numItermax,
-            use_gpu=use_gpu, spatial_key=spatial_key, verbose=verbose, **kwargs
+            use_gpu=use_gpu, spatial_key=spatial_key, verbose=verbose,
+            use_cluster_warm_start=use_cluster_warm_start, **kwargs
         )
 
     # We now prepare the injection into standard cell-level pairwise_align
@@ -634,10 +646,12 @@ def hierarchical_pairwise_align(
         coords_Bs = coords_B_orig[idx_B_shadow]   # (nB_shadow, 2)
 
         # GPU-accelerated Gaussian soft memberships and G_init_shadow
-        G_init_shadow = _cluster_lifted_g_init(
-            coords_As, coords_Bs, centroidsA, centroidsB,
-            sigma_A_clust, sigma_B_clust, Pi_cluster, nx_coarse,
-        )
+        G_init_shadow = None
+        if use_cluster_warm_start:
+            G_init_shadow = _cluster_lifted_g_init(
+                coords_As, coords_Bs, centroidsA, centroidsB,
+                sigma_A_clust, sigma_B_clust, Pi_cluster, nx_coarse,
+            )
 
         # ── Confidence-weighted marginals ─────────────────────────────────────────
         # Encode proximity to the trusted biological core as the FGW marginals rather
@@ -650,8 +664,11 @@ def hierarchical_pairwise_align(
         weight_A_shadow = np.exp(-(dist_A[idx_A_shadow] ** 2) / (2.0 * sigma_A_conf ** 2))
         weight_B_shadow = np.exp(-(dist_B[idx_B_shadow] ** 2) / (2.0 * sigma_B_conf ** 2))
 
-        a_dist = weight_A_shadow / weight_A_shadow.sum()
-        b_dist = weight_B_shadow / weight_B_shadow.sum()
+        if use_confidence_marginals:
+            a_dist = weight_A_shadow / weight_A_shadow.sum()
+            b_dist = weight_B_shadow / weight_B_shadow.sum()
+        else:
+            a_dist = b_dist = None
 
         if visualize_clusters:
                 visualize_global_overlap_projection(
