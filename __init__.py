@@ -26,19 +26,6 @@ from .src import (
     compute_joint_pca,
 )
 
-from .benchmark import (
-    run_kappa_sensitivity,
-    DEFAULT_KAPPA_GRID,
-    run_reg_m_sensitivity,
-    DEFAULT_REG_M_GRID,
-    run_ablation,
-    AblationVariant,
-    MAIN_VARIANTS,
-    SUPPLEMENTARY_VARIANTS,
-    ALL_VARIANTS,
-    VARIANTS_BY_NAME,
-)
-
 __all__ = [
     # core alignment
     'pairwise_align',
@@ -72,16 +59,5 @@ __all__ = [
     'simplex_grid',
     'gpu_available',
     # utils
-    'compute_joint_pca',
-    # benchmarking
-    'run_kappa_sensitivity',
-    'DEFAULT_KAPPA_GRID',
-    'run_reg_m_sensitivity',
-    'DEFAULT_REG_M_GRID',
-    'run_ablation',
-    'AblationVariant',
-    'MAIN_VARIANTS',
-    'SUPPLEMENTARY_VARIANTS',
-    'ALL_VARIANTS',
-    'VARIANTS_BY_NAME',
+    'compute_joint_pca'
 ]
