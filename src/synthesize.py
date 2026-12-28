@@ -1,8 +1,9 @@
 """
 synthesize.py
 ===================
-Interactive *rotatable* bounding-box crop for MERFISH / spatial-transcriptomics
-AnnData slices, with built-in AnnData (.h5ad) save support.
+Interactive crops, MERFISH benchmark loaders and partial-overlap simulations.
+The two preparation notebooks use these functions to keep model inputs
+separate from held-out counts and simulated correspondence labels.
 
 Mirrors the AnnData contract and ``.uns["self_alignment_test"]`` layout of
 ``core.create_random_rectangular_portion`` — including the ``window_angle_radians``
@@ -34,10 +35,12 @@ import warnings
 from pathlib import Path
 from typing import Optional, Tuple
 
-import numpy as np
-import scanpy as sc
+import anndata as ad
+import h5py
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+import numpy as np
+import pandas as pd
 from matplotlib.patches import Polygon as MplPolygon
 from matplotlib.widgets import RectangleSelector, Button, Slider, TextBox
 from anndata import AnnData
@@ -769,11 +772,222 @@ def preview_crop(
     plt.show()
 
 
+# Mouse brain MERFISH benchmark inputs
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_SECTIONS = ROOT / "data" / "Mouse_brain_MERFISH"
+BENCHMARK_DIR = ROOT / "merfish_benchmark"
+SECTION_INVENTORY = BENCHMARK_DIR / "section_inventory.csv"
+ALIGNMENT_PAIRS = BENCHMARK_DIR / "alignment_pairs_and_controls.csv"
+GENE_SPLIT = BENCHMARK_DIR / "alignment_and_heldout_genes.csv"
+SIMULATION_PAIRS = BENCHMARK_DIR / "simulation_pairs.csv"
+SIMULATION_DATA = ROOT / "data" / "merfish_benchmark" / "simulations.h5"
+
+
+def read_section(path):
+    section = ad.read_h5ad(path)
+    if section.raw is None or not section.obs_names.is_unique or not section.raw.var_names.is_unique:
+        raise ValueError(f"Missing raw data or duplicate IDs in {path.name}")
+    return section
+
+
+def load_counts(section, split="fit"):
+    """Return one gene split. Only the fitting data include coordinates and cell-type labels."""
+    if split not in ("fit", "heldout"):
+        raise ValueError("Choose 'fit' or 'heldout'.")
+    sections = pd.read_csv(SECTION_INVENTORY, index_col="section")
+    genes = pd.read_csv(GENE_SPLIT)
+    ids = genes.loc[genes.split == split, "gene_id"]
+    source = read_section(ROOT / sections.at[section, "source_file"])
+    var = source.raw.var.loc[ids, ["feature_name"]].copy()
+    counts = source.raw.X[:, source.raw.var_names.get_indexer(ids)].tocsr()
+    result = ad.AnnData(X=counts, obs=pd.DataFrame(index=source.obs_names.copy()), var=var)
+    if split == "fit":
+        if (counts.sum(axis=1) == 0).any():
+            raise ValueError(f"Zero-count fit cell in {section}")
+        result.obs["cell_type_annot"] = source.obs["cell_type_annot"].copy()
+        result.obsm["spatial"] = source.obsm["spatial"].copy()
+    return result
+
+
+def _pair_counts(pair_id, split):
+    pair = pd.read_csv(ALIGNMENT_PAIRS, index_col="pair_id").loc[pair_id]
+    return load_counts(pair.section_a, split), load_counts(pair.section_b, split)
+
+
+def load_heldout_pair(pair_id):
+    """Return raw evaluation counts in the same cell order as load_pair."""
+    return _pair_counts(pair_id, "heldout")
+
+
+def log_normalize(counts):
+    """Normalize sparse fitting counts to 10,000 per cell before log1p."""
+    x = counts.toarray().astype(np.float64)
+    return np.log1p(x * (1e4 / x.sum(axis=1, keepdims=True))).astype(np.float32)
+
+
+def embed_pair(source, target):
+    """Compute joint PCs from the two observed expression matrices."""
+    from sklearn.decomposition import PCA
+
+    if not source.var_names.equals(target.var_names):
+        raise ValueError("Mismatched fit gene order")
+    pcs = PCA(n_components=50, svd_solver="full").fit_transform(np.vstack([source.X, target.X]))
+    source.obsm["X_pca"], target.obsm["X_pca"] = np.split(pcs, [source.n_obs])
+    return source, target
+
+
+def load_pair(pair_id):
+    """Return fit-only AnnData copies with log-normalized X and a joint 50-PC embedding."""
+    slices = _pair_counts(pair_id, "fit")
+    for a in slices:
+        a.layers["counts"] = a.X.copy()
+        a.X = log_normalize(a.X)
+    return embed_pair(*slices)
+
+
+# Partial-overlap simulations
+
+def _crop_source(u, survivor_rows, target_size, desired):
+    """Slide a half-width window against the fixed right half, using surviving IDs only."""
+    # The source ends at start + 0.5. Count surviving target cells to its left.
+    positions = np.sort(u)
+    starts = positions[positions < 0.5]
+    ends = starts + 0.5
+    sizes = np.searchsorted(positions, ends) - np.searchsorted(positions, starts)
+    shared = np.searchsorted(np.sort(u[survivor_rows]), ends)
+    overlap = 2 * shared / (sizes + target_size)
+    start = starts[np.argmin(np.abs(overlap - desired))]
+    return start, np.flatnonzero((u >= start) & (u < start + 0.5))
+
+
+def _perturb_pair(parent, rows, seed):
+    """Use identical random draws at 1x and 3x thin-plate-spline amplitude."""
+    if __package__:
+        from .perturb import simulate_adjacent_slice
+    else:
+        from perturb import simulate_adjacent_slice
+
+    crop = parent[rows].copy()
+    crop.X = log_normalize(crop.X)
+    diagonal = np.linalg.norm(np.ptp(crop.obsm["spatial"], axis=0))
+    outputs = []
+    for factor in (1, 3):
+        # Birth cells temporarily duplicate row names when sampled with replacement.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Observation names are not unique.*", category=UserWarning)
+            sim = simulate_adjacent_slice(
+                crop, reference=parent, seed=seed, warp_amplitude=factor * 0.01 * diagonal,
+                collision_max_iter=500, dropout_rate=0.10, label_flip_rate=0.10, birth_rate=0.10,
+            )
+        info = sim.uns["self_alignment_test"]["adjacent_simulation"]
+        if not sim.obs_names.is_unique or not info["no_touch_satisfied"]:
+            raise ValueError(f"Invalid target at seed {seed}, warp {factor}x")
+        outputs.append(sim)
+    base, strong = outputs
+    if not (base.obs.equals(strong.obs) and np.array_equal(base.X, strong.X)):
+        raise ValueError("The warp test changed the cells, labels or expression.")
+    return base, strong
+
+
+def build_simulation_block(file, parent, section, seed):
+    """Share one perturbed target across overlap levels for each donor and seed."""
+    rng = np.random.default_rng([section.donor_id, seed])
+    angle = rng.uniform(0, 2 * np.pi)
+    projection = parent.obsm["spatial"] @ np.array([np.cos(angle), np.sin(angle)])
+    u = (projection - projection.min()) / np.ptp(projection)
+    sim_seed = int(rng.integers(2**31))
+    base, strong = _perturb_pair(parent, np.flatnonzero(u >= 0.5), sim_seed)
+    info = base.uns["self_alignment_test"]["adjacent_simulation"]
+    survivors = info["dropout_kept_positions"]
+    order = rng.permutation(base.n_obs)
+    target_ids = base.obs_names.to_numpy(dtype=str, copy=True)
+    target_ids[base.obs.adjacent_is_birth.to_numpy()] = ""
+    target_ids = target_ids[order]
+    if set(target_ids) - {""} != set(parent.obs_names[survivors]):
+        raise ValueError("Surviving target IDs do not match the simulator's parent rows.")
+
+    prefix = f"{section.age_weeks}wk_d{section.donor_id}_s{section.slice_id}_seed{seed}"
+    block = file.create_group(prefix)
+    block.attrs["section"] = section.section
+    block.create_dataset("target_ids", data=target_ids.astype("S"))
+    block.create_dataset("labels", data=base.obs.cell_type_annot.to_numpy(dtype="S")[order])
+    block.create_dataset("expression", data=base.X[order], compression="lzf", shuffle=True)
+    block.create_dataset("spatial", data=base.obsm["spatial"][order])
+    block.create_dataset("spatial_strong", data=strong.obsm["spatial"][order])
+
+    for desired in (0.25, 0.50, 0.75):
+        start, rows = _crop_source(u, survivors, base.n_obs, desired)
+        rows = rng.permutation(rows)
+        cases = {"standard": rows}
+        if desired == 0.5:
+            astro = np.flatnonzero(parent.obs.cell_type_annot.to_numpy()[rows] == "Astro")
+            remove = rng.choice(astro, round(0.75 * len(astro)), replace=False)
+            cases.update(strong_warp=rows, class_imbalance=np.delete(rows, remove))
+
+        for condition, selected in cases.items():
+            pair_id = f"{prefix}_{int(100 * desired)}_{condition}"
+            source_ids = parent.obs_names[selected].to_numpy(dtype=str)
+            mask_a = np.isin(source_ids, target_ids)
+            mask_b = np.isin(target_ids, source_ids)
+            shared = int(mask_a.sum())
+            group = file.create_group(pair_id)
+            group["target"] = block  # HDF5 hard link. Each donor/seed stores target expression once.
+            group["source_ids"] = source_ids.astype("S")
+            group["source_overlap"] = mask_a
+            group["target_overlap"] = mask_b
+            group["target_spatial"] = block["spatial_strong" if condition == "strong_warp" else "spatial"]
+            yield dict(
+                pair_id=pair_id, section=section.section, age_weeks=section.age_weeks, donor_id=section.donor_id,
+                seed=seed, condition=condition, nominal_overlap=desired,
+                focused=(seed == 0 and condition == "standard"),
+                n_source=len(selected), n_target=base.n_obs, n_shared=shared,
+                overlap_source=mask_a.mean(), overlap_target=mask_b.mean(),
+                actual_overlap=2 * shared / (len(selected) + base.n_obs),
+                removed_astro=len(rows) - len(selected), n_spurious=info["n_birth"],
+                crop_angle_deg=np.degrees(angle), source_start=start, perturbation_seed=sim_seed,
+                warp_amplitude=info["warp_amplitude"] * (3 if condition == "strong_warp" else 1),
+            )
+
+
+def load_simulation(pair_id):
+    """Return shuffled, anonymous AnnData inputs for alignment. Only observed fields are exposed."""
+    with h5py.File(SIMULATION_DATA, "r") as file:
+        pair = file[pair_id]
+        target = pair["target"]
+        parent = load_counts(target.attrs["section"])
+        if not np.array_equal(parent.var_names, file["genes"].asstr()[:]):
+            raise ValueError("The fitting genes have changed. Regenerate the simulations.")
+        source = parent[pair["source_ids"].asstr()[:]].copy()
+        source.obs_names = [f"a{i}" for i in range(source.n_obs)]
+        source.X = log_normalize(source.X)
+        labels = target["labels"].asstr()[:]
+        obs = pd.DataFrame({"cell_type_annot": labels}, index=[f"b{i}" for i in range(len(labels))])
+        observed = ad.AnnData(X=target["expression"][:], obs=obs, var=source.var.copy(),
+                              obsm={"spatial": pair["target_spatial"][:]})
+    return embed_pair(source, observed)
+
+
+def load_simulation_truth(pair_id):
+    """Return scoring data in input row order. Empty IDs denote births, -1 denotes no partner."""
+    with h5py.File(SIMULATION_DATA, "r") as file:
+        pair = file[pair_id]
+        source = pair["source_ids"].asstr()[:]
+        target = pair["target/target_ids"].asstr()[:]
+        to_source = pd.Index(source).get_indexer(target)
+        to_target = np.full(len(source), -1, dtype=int)
+        matched = np.flatnonzero(to_source >= 0)
+        to_target[to_source[matched]] = matched
+        return dict(source_ids=source, target_ids=target, source_to_target=to_target,
+                    target_to_source=to_source, source_overlap=pair["source_overlap"][:],
+                    target_overlap=pair["target_overlap"][:])
+
+
 if __name__ == "__main__":
     data_dir = "../data/"
     data_file = "adata90wk_donor_id_3_slice_0.h5ad"
 
-    adata = sc.read_h5ad(data_dir + data_file)
+    adata = ad.read_h5ad(data_dir + data_file)
 
     selector = create_interactive_rectangular_portion(
         adata,                       # your full MERFISH AnnData
