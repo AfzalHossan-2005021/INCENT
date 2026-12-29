@@ -848,6 +848,11 @@ def load_pair(pair_id):
 
 # Partial-overlap simulations
 
+def _crop_axis(parent, angle):
+    projection = parent.obsm["spatial"] @ np.array([np.cos(angle), np.sin(angle)])
+    return (projection - projection.min()) / np.ptp(projection)
+
+
 def _crop_source(u, survivor_rows, target_size, desired):
     """Slide a half-width window against the fixed right half, using surviving IDs only."""
     # The source ends at start + 0.5. Count surviving target cells to its left.
@@ -894,8 +899,7 @@ def build_simulation_block(file, parent, section, seed):
     """Share one perturbed target across overlap levels for each donor and seed."""
     rng = np.random.default_rng([section.donor_id, seed])
     angle = rng.uniform(0, 2 * np.pi)
-    projection = parent.obsm["spatial"] @ np.array([np.cos(angle), np.sin(angle)])
-    u = (projection - projection.min()) / np.ptp(projection)
+    u = _crop_axis(parent, angle)
     sim_seed = int(rng.integers(2**31))
     base, strong = _perturb_pair(parent, np.flatnonzero(u >= 0.5), sim_seed)
     info = base.uns["self_alignment_test"]["adjacent_simulation"]
@@ -969,18 +973,40 @@ def load_simulation(pair_id):
 
 
 def load_simulation_truth(pair_id):
-    """Return scoring data in input row order. Empty IDs denote births, -1 denotes no partner."""
+    """Return surviving matches and geometric crop membership in input order.
+
+    Empty target IDs are births. Exclude them from geometric scoring only.
+    A missing partner (-1) can still lie inside the other crop's window.
+    """
     with h5py.File(SIMULATION_DATA, "r") as file:
         pair = file[pair_id]
         source = pair["source_ids"].asstr()[:]
         target = pair["target/target_ids"].asstr()[:]
-        to_source = pd.Index(source).get_indexer(target)
-        to_target = np.full(len(source), -1, dtype=int)
-        matched = np.flatnonzero(to_source >= 0)
-        to_target[to_source[matched]] = matched
-        return dict(source_ids=source, target_ids=target, source_to_target=to_target,
-                    target_to_source=to_source, source_overlap=pair["source_overlap"][:],
-                    target_overlap=pair["target_overlap"][:])
+        source_overlap = pair["source_overlap"][:]
+        target_overlap = pair["target_overlap"][:]
+
+    to_source = pd.Index(source).get_indexer(target)
+    to_target = np.full(len(source), -1, dtype=int)
+    matched = np.flatnonzero(to_source >= 0)
+    to_target[to_source[matched]] = matched
+
+    # Recover the windows before dropout, thinning and target deformation.
+    row = pd.read_csv(SIMULATION_PAIRS, index_col="pair_id", float_precision="round_trip").loc[pair_id]
+    parent = load_counts(row.section)
+    u = _crop_axis(parent, np.radians(row.crop_angle_deg))
+    in_source = (u >= row.source_start - 1e-10) & (u < row.source_start + 0.5 - 1e-10)
+    in_target = u >= 0.5
+    real = target != ""
+    a = parent.obs_names.get_indexer(source)
+    b = parent.obs_names.get_indexer(target[real])
+    if (a < 0).any() or (b < 0).any() or not (in_source[a].all() and in_target[b].all()):
+        raise ValueError(f"Parent IDs or crop windows disagree for {pair_id}")
+    target_geometry = np.zeros(len(target), dtype=bool)
+    target_geometry[real] = in_source[b]
+    return dict(source_ids=source, target_ids=target, source_to_target=to_target,
+                target_to_source=to_source, source_overlap=source_overlap,
+                target_overlap=target_overlap, source_geometry=in_target[a],
+                target_geometry=target_geometry)
 
 
 if __name__ == "__main__":

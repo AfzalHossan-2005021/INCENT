@@ -1,0 +1,51 @@
+# INCENT manuscript revision checklist
+
+## 1. Prepare the mouse MERFISH data
+
+- [x] **01** Checked [31 sections from 12 donors](merfish_benchmark/section_inventory.csv). Reserved donors 1, 3 and 12 for tuning. [Prior use](merfish_benchmark/README.md#donors-and-pairs) of donors 4, 5 and 11 and the within-donor pairs is documented.
+- [x] **02** Verified [nine within-donor pairs, nine cross-age pairs and eight same-age, different-donor controls](merfish_benchmark/alignment_pairs_and_controls.csv), including both control links per cross-age pair.
+- [x] **03** Split [299 fitting genes and 75 evaluation genes](merfish_benchmark/alignment_and_heldout_genes.csv) before normalization and PCA in [prepare_data.ipynb](scripts/prepare_data.ipynb).
+
+## 2. Build the simulations
+
+- [x] **04** Prepared [27 two-sided crops](merfish_benchmark/simulation_pairs.csv) across three donors, three seeds and 25%, 50% and 75% overlap. From the 50% pairs, tripled the warp or removed 75% of source astrocytes in [18 separate stress tests](merfish_benchmark/README.md#simulations).
+- [x] **05** Checked [all 45 pairs](scripts/align_synthetic.ipynb), surviving matches and both masks. The nine standard seed-0 pairs have `focused=True`.
+
+## 3. Verify the scores before tuning
+
+- [x] **06** Updated [foscttm](src/evaluation.py) for shuffled, partial matches in both directions. [Verified](scripts/align_synthetic.ipynb) cFOSCTTM of 0 for perfect plans and 0.5 for uniform plans. Ties and missing predictions count as top-1 errors.
+- [x] **07** Preserved both [footprint masks](src/core.py) before fallback. Verified per-side precision, recall and IoU for surviving matches and geometric overlap separately on all 45 simulations. Geometry excludes spurious cells.
+- [x] **08** Verified [held-out transfer and coverage](merfish_benchmark/README.md#real-pairs) using constructed plans on all 26 real pairs and controls. Checked cell order, zero-count rows and shared recipients in both directions. Kept fitting costs and cell-type agreement supplementary.
+
+## 4. Pilot the methods and freeze the settings
+
+- [ ] **09** In [tune-hyperparameter.ipynb](scripts/tune-hyperparameter.ipynb), reuse the [crop generator](src/synthesize.py) on donors 1, 3 and 12 with the 299 fitting genes. Give every method the same crops and up to four settings including defaults. Select by mean top-1 recovery across donors. Keep test overlap, matches and evaluation genes hidden.
+- [ ] **10** Both [PASTE2 attempts](scripts/run-paste2.ipynb) hit the inner EMD limit of 1,000,000 iterations. On 1,000 cells per side, test estimated overlap and fixed `s` of 0.25, 0.50 and 0.75 in float64. Check costs, warnings and transported mass. If needed, increase the inner limit or dummy count where supported, then try [PASTE3's PASTE2 implementation](https://raphael-group.github.io/paste3/notebooks/paste2_tutorial.html).
+- [ ] **11** Pilot each selected setting on a full tuning pair. Freeze versions, inputs, seeds, parameters, scoring rules and resource limits in the [benchmark guide](merfish_benchmark/README.md) before testing. If only smaller runs work, compare methods separately on identical subsets with recomputed matches and masks.
+
+## 5. Compare methods and isolate each contribution in mouse data
+
+- [ ] **12** Run [INCENT](scripts/run_incent.ipynb), [moscot](scripts/run_moscot.ipynb), [STalign](scripts/run_stalign.ipynb), PASTE2 and [RAFT-UP](https://github.com/L1feiyu/raftup_repo) on 45 simulations and 18 real pairs. Log hardware, wall time, peak process RAM, GPU memory and solver status. Report failures, empty footprints and coarse fallbacks separately.
+- [ ] **13** On the nine focused pairs, add expression-only FGW (`pairwise_align` with β = γ = 0), [PASTE and CAST](scripts/run_moscot.ipynb) and [SLAT](https://slat.readthedocs.io/en/latest/tutorials/basic_usage.html). Include PRECAST, SPACEL, Spateo and GPSA if they return matches or aligned coordinates from the same inputs within budget. Document each exclusion.
+- [ ] **14** Compare full INCENT with six [one-at-a-time ablations](src/core.py) on those nine pairs. Test flat `pairwise_align` with unchanged weights, β = 0 alone, γ = 0 alone, no footprint restriction, no warm start and uniform marginals. Report changes in recovery, coverage, time and memory.
+- [ ] **15** Score STalign's simulated warps directly by nearest-neighbor recovery and true-partner distance. Reuse saved warps for Gaussian plans with k = 4, 8, 16 and bandwidths of 0.5×, 1×, 2× the median positive 8-neighbor distance. Show sensitivity of recovery and real gene transfer.
+- [ ] **16** Report paired differences and completion counts by condition, within age and separately for 4–24, 4–90 and 24–90 weeks. Compare each stress test with its matched 50% run. Show donor means and seed ranges. Identify reused donors and sections. The 45 simulations represent three parent sections.
+
+## 6. Check the mouse aging claims
+
+- [ ] **17** Compute the [age score](scripts/downstream_analysis.ipynb) as weighted distance divided by the cell's actual transported mass. Leave zero-mass cells unscored. Run INCENT once per control. Compare each cross-age endpoint with its linked control on the same mapped cells within type. Repeat with held-out expression alone.
+- [ ] **18** Report [noise sensitivity](scripts/statistical_analysis.ipynb) as score changes. Preserve signed standardized values. Explain why 100 draws give p-value limits of 1/101 and 1, then remove noise-based significance claims. Apply Benjamini–Hochberg correction across SpatialDE tests.
+- [ ] **19** Treat SVR rankings as descriptive because predictors enter the score. Remove driver claims and unrelated citations. If contrasts vary across donors or disappear against controls, report cross-section dissimilarity and discuss batch and composition effects.
+
+## 7. Validate alignment on human brain MERFISH
+
+- [x] **20** Verified 17 samples from 10 donors with 247 shared genes. Donors 1278, 4638, 5288, 6052, 5887, 5451 and 5657 each provide one candidate pair.
+- [ ] **21** Check source records for comparable cortical regions and record the [imaging batch](https://www.nature.com/articles/s41586-025-09435-8) before alignment. Document exclusions. All files have `slice=0`, so sample names alone cannot establish adjacency.
+- [ ] **22** In [prepare_data.ipynb](scripts/prepare_data.ipynb), read counts from `.X` and compute shared cell types across all samples. Keep the same cells for every method and report the fraction labeled `unknown*` per sample. Split sorted gene symbols once with NumPy seed 42. Use 198 genes for normalization, PCA and alignment. Reserve 49 for scoring.
+- [ ] **23** Run INCENT, moscot, STalign, PASTE2 and RAFT-UP on every eligible pair with the mouse settings frozen in step 11 (up to 35 runs). Report held-out gene transfer and coverage from step 08, runtime, peak memory and failures by donor and batch. Keep human results separate from the mouse experiments.
+
+## 8. Revise the manuscript
+
+- [ ] **24** Match [hierarchical.py](src/hierarchical.py) and [utils.py](src/utils.py). Use cos(hθ) and sin(hθ). Define centroid distance by Dijkstra on the undirected Delaunay graph with Euclidean edge lengths. Unreachable pairs receive twice the largest finite distance. Tabulate coarse FUGW and fine Frank–Wolfe FGW regularization, scaling, initialization, precision, stopping criteria, iteration limits and numerical safeguards.
+- [ ] **25** Compare inputs, overlap assumptions and outputs in one table. Distinguish rigid INCENT from nonrigid STalign. Discuss RAFT-UP, [FPGW](https://arxiv.org/abs/2502.09934), [unbalanced COOT](https://arxiv.org/abs/2205.14923) in single-cell integration and [FUGW](https://proceedings.neurips.cc/paper_files/paper/2022/hash/8906cac4ca58dcaf17e97a0486ad57ca-Abstract-Conference.html) in neuroimaging. Disclose that supplied labels may reflect the full gene panel.
+- [ ] **26** Base the abstract and conclusions on recovery, overlap, held-out transfer and measured resource use. Fix the funding placeholder, repository and archive links, rounding, train/test R² and figure-specific jitter settings. Close each review point with a result, correction or explicit limitation.

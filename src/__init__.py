@@ -7,6 +7,8 @@ from .core import (
 from .evaluation import (
     label_transfer_accuracy,
     foscttm,
+    footprint_scores,
+    score_heldout_pair,
     expression_transfer_corr,
     calculate_neighborhood_dissimilarity_cost,
     calculate_gene_expression_dissimilarity,
@@ -50,12 +52,14 @@ __all__ = [
     'hierarchical_pairwise_align',
     'align_multiple_slices',
     # primary metrics
-    'label_transfer_accuracy',
     'foscttm',
+    'footprint_scores',
+    'score_heldout_pair',
+    # supplementary metrics
+    'label_transfer_accuracy',
     'expression_transfer_corr',
     'evaluate_alignment',
     'calculate_performance_metrics',
-    # supplementary metrics
     'calculate_neighborhood_dissimilarity_cost',
     'calculate_gene_expression_dissimilarity',
     'cell_type_matching',

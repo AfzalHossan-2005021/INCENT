@@ -1,52 +1,22 @@
 """
-evaluation.py
-=============
-Alignment quality metric battery for INCENT.
+Alignment scores for plans with source cells in rows and target cells in columns.
 
-Metric taxonomy
----------------
-PRIMARY  (objective-independent; use in the main benchmark table):
-    lta            Label Transfer Accuracy — hard argmax prediction accuracy.
-    foscttm        Fraction Of Samples Closer Than True Match (Demetci et al., 2022).
-                   Auto-extracted from the simulated slice's .uns when available.
+Simulations: foscttm(pi, truth) measures bidirectional match recovery.
+footprint_scores(footprint, truth) compares the predicted masks with surviving
+matches and the original crop windows. Load truth only after alignment.
 
-EXPRESSION PROXY  (label-free; soft expression-consistency check):
-    expr_corr      Mean per-gene Pearson correlation, predicted vs measured.
+Real pairs: score_heldout_pair measures transfer on reserved genes, first on
+each method's mapped cells and then on the intersection across methods.
 
-SUPPLEMENTARY  (direct components of INCENT's objective; biased when comparing methods):
-    final_obj_neighbor      Weighted JSD neighbourhood dissimilarity.
-    final_obj_gene          Weighted cosine gene-expression dissimilarity.
-    final_cell_type_match   Soft cell-type correspondence fraction.
-
-SCALABILITY:
-    benchmark_method        Wall-clock time + peak RSS for any callable.
-
-Orientation convention
-----------------------
-pi has shape (n_sliceA, n_sliceB) as returned by hierarchical_pairwise_align(A, B).
-In evaluate_alignment, sim_axis controls which slice is the simulated one
-(0 = sliceA is sim, 1 = sliceB is sim); pi is internally oriented to (n_sim, n_parent)
-before computing LTA and expression correlation.  FOSCTTM receives the transposed
-plan (n_parent, n_sim) as the metric requires.
-
-In calculate_performance_metrics the convention is sliceA = reference/parent (rows),
-sliceB = simulated (cols); FOSCTTM ground-truth indices are auto-extracted from sliceB.uns.
-
-Ground-truth correspondences (FOSCTTM)
----------------------------------------
-simulate_adjacent_slice stores:
-    sim.uns["self_alignment_test"]["adjacent_simulation"]["dropout_kept_positions"]
-               shape (n_sim,), int64
-For each sim cell j, dropout_kept_positions[j] is the row index of its true match in
-the reference slice.  evaluate_alignment / calculate_performance_metrics extract this
-automatically; pass gt_src_indices explicitly to override.
+The legacy wrappers retain label transfer, fitting-gene expression and
+objective costs for diagnostics. These depend on inputs used for fitting.
 """
 
 from __future__ import annotations
 
 import time
 import tracemalloc
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple, Union
 
 import numpy as np
 import scipy.sparse as sp
@@ -99,13 +69,17 @@ def _print_metrics(results: Dict, W: int = 82) -> None:
     print(f"{'ALIGNMENT QUALITY METRICS':^{W}}")
     print("=" * W)
 
-    print(f"\n  {'PRIMARY METRICS  (objective-independent)':}")
-    print(f"  {sep}")
-    print(_row("Label Transfer Accuracy (LTA)", results.get("lta"), "↑"))
     if results.get("foscttm") is not None:
-        print(_row("FOSCTTM (symmetric mean)", results.get("foscttm"), "↓"))
+        print("\n  SIMULATION MATCH RECOVERY")
+        print(f"  {sep}")
+        print(_row("cFOSCTTM (symmetric mean)", results.get("foscttm"), "↓"))
         print(_row("  FOSCTTM  A→B", results.get("foscttm_A_to_B"), "↓"))
         print(_row("  FOSCTTM  B→A", results.get("foscttm_B_to_A"), "↓"))
+        print(_row("Top-1 recovery (symmetric mean)", results.get("top1"), "↑"))
+
+    print("\n  SUPPLEMENTARY METRICS")
+    print(f"  {sep}")
+    print(_row("Label Transfer Accuracy (LTA)", results.get("lta"), "↑"))
     if results.get("expr_corr") is not None:
         print(_row("Expression Transfer Correlation", results.get("expr_corr"), "↑"))
 
@@ -117,8 +91,6 @@ def _print_metrics(results: Dict, W: int = 82) -> None:
         print(f"  {'cells correct':<44} {d['n_correct']}")
         print(f"  {'cells skipped (low mass)':<44} {d['n_skipped_low_mass']}")
 
-    print(f"\n  {'SUPPLEMENTARY METRICS  (in INCENT objective — biased; supplementary only)':}")
-    print(f"  {sep}")
     for label, k_init, k_fin, direction, lower_is_better in [
         ("Neighbourhood Dissimilarity (JSD)",
          "initial_obj_neighbor", "final_obj_neighbor", "↓", True),
@@ -141,7 +113,7 @@ def _print_metrics(results: Dict, W: int = 82) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PRIMARY METRIC 1 — Label Transfer Accuracy
+# SUPPLEMENTARY — Label Transfer Accuracy
 # ─────────────────────────────────────────────────────────────────────────────
 
 def label_transfer_accuracy(
@@ -199,131 +171,191 @@ def label_transfer_accuracy(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PRIMARY METRIC 2 — FOSCTTM
+# MATCH RECOVERY AND FOOTPRINT ACCURACY
 # ─────────────────────────────────────────────────────────────────────────────
 
-def foscttm(
-    pi: np.ndarray,
-    gt_src_indices: np.ndarray,
-    chunk_size: int = 512,
-) -> Dict[str, float]:
+def _checked_plan(pi):
+    """Accept dense or sparse plans without making a full float64 copy."""
+    pi = pi.tocsr() if sp.issparse(pi) else np.asarray(pi)
+    if pi.ndim != 2 or min(pi.shape) == 0:
+        raise ValueError("Expected a nonempty source-by-target plan.")
+    values = pi.data if sp.issparse(pi) else pi
+    if not (values.min(initial=0) >= 0 and np.isfinite(values.max(initial=0))):
+        raise ValueError("Transport weights must be finite and nonnegative.")
+    return pi
+
+
+def _match_indices(truth, shape):
+    """Validate reciprocal maps, retaining the original shuffled positions."""
+    n_a, n_b = shape
+    if isinstance(truth, dict):
+        ab = np.asarray(truth["source_to_target"])
+        ba = np.asarray(truth["target_to_source"])
+        if ab.shape != (n_a,) or ba.shape != (n_b,):
+            raise ValueError("Match maps must cover both sides of the plan.")
+    else:
+        # Older simulate_adjacent_slice outputs put births after all survivors.
+        ab = None
+        ba = np.asarray(truth)
+        if ba.ndim != 1 or ba.size > n_b:
+            raise ValueError("Invalid target-to-source map length.")
+    if ba.dtype.kind not in "iu" or (ba < -1).any() or (ba >= n_a).any():
+        raise ValueError("Invalid target-to-source indices.")
+    j = np.flatnonzero(ba >= 0)
+    i = ba[j]
+    if len(np.unique(i)) != len(i):
+        raise ValueError("Each source can have only one true partner.")
+    if ab is not None:
+        inverse = np.full(n_a, -1, dtype=int)
+        inverse[i] = j
+        if ab.dtype.kind not in "iu" or not np.array_equal(ab, inverse):
+            raise ValueError("Match maps are not reciprocal.")
+    return i, j
+
+
+def _rank_matches(plan, rows, partners, chunk_size):
+    if not len(rows):
+        return float("nan"), float("nan")
+    ranks = hits = 0
+    for start in range(0, len(rows), chunk_size):
+        idx = slice(start, start + chunk_size)
+        block = plan[rows[idx], :]
+        if sp.issparse(block):
+            block = block.toarray()
+        weight = block[np.arange(len(block)), partners[idx]]
+        higher = (block > weight[:, None]).sum(axis=1)
+        tied = (block == weight[:, None]).sum(axis=1) - 1
+        ranks += (higher + 0.5 * tied).sum()
+        hits += np.count_nonzero((weight > 0) & (higher == 0) & (tied == 0))
+    return float(ranks / (len(rows) * max(plan.shape[1] - 1, 1))), hits / len(rows)
+
+
+def foscttm(pi, gt_src_indices, chunk_size: int = 512) -> dict:
+    """Score a source-by-target plan against load_simulation_truth output.
+
+    Also accepts the legacy target-to-source index vector. Only cells with
+    known partners are queries. Every opposing cell is a candidate, including
+    unmatched cells. Midranks give 0.5 for a flat row. Strict top-1 requires
+    a unique positive maximum. Ties and abstentions count as misses.
     """
-    FOSCTTM — Fraction Of Samples Closer Than True Match (Demetci et al., 2022).
-
-    Coupling-space ranking metric: for each ground-truth pair (i*, j) the score is
-    the fraction of cells in the opposing set that receive strictly more coupling weight
-    than the true match.  Lower is better; 0.0 = perfect; ~0.5 = random.
-
-    Two symmetric directions are computed and averaged:
-        B→A : for each sim cell j, rank of its true ref-match in column j of Pi.
-        A→B : for each ref cell i*, rank of its true sim-match in row i* of Pi.
-
-    Tie-breaking is midpoint so that a perfect plan → 0.0 and a uniform plan → 0.5.
-
-    Parameters
-    ----------
-    pi : ndarray, shape (n_A, n_B)
-        Transport plan; rows = reference (parent), columns = simulated.
-    gt_src_indices : array-like, shape (n_matched,)
-        gt_src_indices[j] = i* — the reference-slice row index of the true match for
-        simulated cell j.  Auto-extracted from sim.uns by evaluate_alignment when
-        produced by simulate_adjacent_slice.
-    chunk_size : int
-        Memory chunk for the inner loops.  Default 512 ≈ 40 MB peak at 10k cells.
-
-    Returns
-    -------
-    dict : 'foscttm' (symmetric mean, lower is better),
-           'foscttm_B_to_A', 'foscttm_A_to_B'.
-    """
-    pi = np.asarray(pi, dtype=np.float64)
-    gt_src_indices = np.asarray(gt_src_indices, dtype=np.int64)
-    n_A, n_B = pi.shape
-    n_matched = len(gt_src_indices)
-
-    j_range = np.arange(n_matched, dtype=np.int64)
-    true_weights = pi[gt_src_indices, j_range]          # (n_matched,)
-
-    # ── Direction B→A ────────────────────────────────────────────────────────
-    scores_B = np.empty(n_matched, dtype=np.float64)
-    for start in range(0, n_matched, chunk_size):
-        end = min(start + chunk_size, n_matched)
-        col_block = pi[:, start:end]                    # (n_A, chunk)
-        tw = true_weights[start:end][np.newaxis, :]    # (1, chunk)
-        strictly = (col_block > tw).sum(axis=0).astype(np.float64)
-        tied = (col_block == tw).sum(axis=0).astype(np.float64) - 1.0
-        scores_B[start:end] = (strictly + 0.5 * tied) / (n_A - 1)
-    foscttm_B_to_A = float(scores_B.mean())
-
-    # ── Direction A→B ────────────────────────────────────────────────────────
-    scores_A = np.empty(n_matched, dtype=np.float64)
-    for start in range(0, n_matched, chunk_size):
-        end = min(start + chunk_size, n_matched)
-        rows = gt_src_indices[start:end]
-        row_block = pi[rows, :]                         # (chunk, n_B)
-        tw = true_weights[start:end][:, np.newaxis]    # (chunk, 1)
-        strictly = (row_block > tw).sum(axis=1).astype(np.float64)
-        tied = (row_block == tw).sum(axis=1).astype(np.float64) - 1.0
-        scores_A[start:end] = (strictly + 0.5 * tied) / (n_B - 1)
-    foscttm_A_to_B = float(scores_A.mean())
-
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive.")
+    pi = _checked_plan(pi)
+    i, j = _match_indices(gt_src_indices, pi.shape)
+    ab, hits_ab = _rank_matches(pi, i, j, chunk_size)
+    ba, hits_ba = _rank_matches(pi.T, j, i, chunk_size)
     return {
-        "foscttm": 0.5 * (foscttm_B_to_A + foscttm_A_to_B),
-        "foscttm_B_to_A": foscttm_B_to_A,
-        "foscttm_A_to_B": foscttm_A_to_B,
+        "n_matched": len(i),
+        "foscttm": (ab + ba) / 2,
+        "foscttm_A_to_B": ab, "foscttm_B_to_A": ba,
+        "top1": (hits_ab + hits_ba) / 2,
+        "top1_A_to_B": hits_ab, "top1_B_to_A": hits_ba,
     }
 
 
+def footprint_scores(footprint, truth):
+    """Score the original, pre-fallback masks returned by hierarchical_pairwise_align."""
+    scores = {key: footprint[key] for key in ("empty", "coarse_fallback", "skipped")}
+    for side in ("source", "target"):
+        mask = footprint[side]
+        if mask is None:
+            continue  # No footprint was estimated. Never infer one from the plan.
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape != truth[side + "_overlap"].shape:
+            raise ValueError(f"Wrong {side} footprint shape.")
+        for kind in ("overlap", "geometry"):
+            expected = truth[side + "_" + kind]
+            predicted = mask
+            if side == "target" and kind == "geometry":
+                real = truth["target_ids"] != ""
+                predicted, expected = predicted[real], expected[real]
+            tp = np.count_nonzero(predicted & expected)
+            prefix = f"{side}_{kind}_"
+            scores[prefix + "precision"] = tp / max(np.count_nonzero(predicted), 1)
+            scores[prefix + "recall"] = tp / max(np.count_nonzero(expected), 1)
+            scores[prefix + "iou"] = tp / max(np.count_nonzero(predicted | expected), 1)
+    return scores
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# EXPRESSION PROXY
+# EXPRESSION TRANSFER
 # ─────────────────────────────────────────────────────────────────────────────
 
-def expression_transfer_corr(
-    pi: np.ndarray,
-    expr_source: np.ndarray,
-    expr_target: np.ndarray,
-    *,
-    max_genes: int = 2000,
-) -> dict:
-    """
-    Mean per-gene Pearson correlation between barycentric-predicted and measured
-    target expression (label-free expression-consistency proxy).
+def _transfer(pi, source):
+    """Predict all target rows once, retaining zero-count cells with positive mass."""
+    mass = np.asarray(pi.sum(axis=0, dtype=np.float64)).ravel()
+    mapped = mass > 0
+    predicted = pi.T @ source
+    np.divide(predicted, mass[:, None], out=predicted, where=mapped[:, None])
+    return predicted, mapped
 
-    For each mapped target cell j:
-        pred[j] = Σ_i Pi[i,j] · expr_source[i] / Σ_i Pi[i,j]
-    Then correlate pred vs expr_target across mapped cells, per gene.
 
-    Genes with near-zero variance in either side are skipped; up to max_genes
-    most-variable genes are used for speed.
+def _transfer_corr(predicted, measured, mapped, max_genes=None):
+    n = int(mapped.sum())
+    if n < 3:
+        return {"expr_corr": float("nan"), "n_genes": 0, "n_scored": n}
 
-    Returns dict: 'expr_corr', 'n_genes', 'n_scored'.
-    """
-    pi = np.asarray(pi, dtype=np.float64)
-    A = _dense(expr_source)
-    B = _dense(expr_target)
-    col_mass = pi.sum(axis=0)
-    mapped = col_mass > 0
-    if mapped.sum() < 3:
-        return {"expr_corr": float("nan"), "n_genes": 0, "n_scored": int(mapped.sum())}
-
-    pred = np.zeros_like(B)
-    pred[mapped] = (pi[:, mapped].T @ A) / col_mass[mapped, None]
-
-    Bm, Pm = B[mapped], pred[mapped]
-    if B.shape[1] > max_genes:
-        keep = np.argsort(Bm.var(axis=0))[::-1][:max_genes]
-        Bm, Pm = Bm[:, keep], Pm[:, keep]
+    actual, pred = measured[mapped], predicted[mapped]
+    if max_genes is not None and measured.shape[1] > max_genes:
+        keep = np.argsort(actual.var(axis=0))[::-1][:max_genes]
+        actual, pred = actual[:, keep], pred[:, keep]
 
     corrs = []
-    for g in range(Bm.shape[1]):
-        b, p = Bm[:, g], Pm[:, g]
+    for b, p in zip(actual.T, pred.T):
         if b.std() > 1e-12 and p.std() > 1e-12:
             corrs.append(float(np.corrcoef(b, p)[0, 1]))
-    return {
-        "expr_corr": float(np.nanmean(corrs)) if corrs else float("nan"),
-        "n_genes": int(len(corrs)),
-        "n_scored": int(mapped.sum()),
-    }
+    return {"expr_corr": float(np.mean(corrs)) if corrs else float("nan"),
+            "n_genes": len(corrs), "n_scored": n}
+
+
+def expression_transfer_corr(pi, expr_source, expr_target, *, max_genes: int = 2000) -> dict:
+    """Mean per-gene Pearson correlation for source-to-target transfer."""
+    predicted, mapped = _transfer(_checked_plan(pi), _dense(expr_source))
+    return _transfer_corr(predicted, _dense(expr_target), mapped, max_genes)
+
+
+def score_heldout_pair(pair_id, plans):
+    """Score completed alignments on the same pair without refitting.
+
+    plans maps a method name to (plan, source_obs_names, target_obs_names)
+    in the exact row and column order used for alignment. Supply all successful
+    methods together. Returns one record per method and support ('mapped'
+    or 'common'). Coverage refers to the recipient cells in each direction.
+    """
+    from .synthesize import load_heldout_pair
+
+    if not plans:
+        raise ValueError("Provide at least one completed alignment.")
+    a, b = load_heldout_pair(pair_id)
+    if not a.var_names.equals(b.var_names):
+        raise ValueError("Held-out gene order differs between sections.")
+    x, y = _dense(a.X), _dense(b.X)
+    predictions = {}
+    for name, (pi, ids_a, ids_b) in plans.items():
+        if not np.array_equal(ids_a, a.obs_names) or not np.array_equal(ids_b, b.obs_names):
+            raise ValueError(f"{pair_id} {name}: cell order differs from held-out counts.")
+        pi = _checked_plan(pi)
+        if pi.shape != (len(x), len(y)):
+            raise ValueError(f"{pair_id} {name}: plan shape differs from cell counts.")
+        predictions[name] = (_transfer(pi, x), _transfer(pi.T, y))
+
+    # Restrict only the recipients for scoring. Trimming the plan itself would
+    # change the predicted expression and could leave new zero-mass rows.
+    common = [np.logical_and.reduce([p[k][1] for p in predictions.values()]) for k in (0, 1)]
+    rows = []
+    for name, directions in predictions.items():
+        for support in ("mapped", "common"):
+            row = dict(pair_id=pair_id, method=name, support=support)
+            for k, (suffix, measured) in enumerate((("A_to_B", y), ("B_to_A", x))):
+                pred, mapped = directions[k]
+                mask = common[k] if support == "common" else mapped
+                scores = _transfer_corr(pred, measured, mask)
+                scores["coverage"] = float(mask.mean())
+                row.update({f"{metric}_{suffix}": value for metric, value in scores.items()})
+            for metric in ("expr_corr", "coverage"):
+                row[metric] = (row[metric + "_A_to_B"] + row[metric + "_B_to_A"]) / 2
+            rows.append(row)
+    return rows
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -394,12 +426,13 @@ def evaluate_alignment(
     label_key: str = "cell_type_annot",
     sim_axis: int = 0,
     mass_threshold: float = 0.0,
-    gt_src_indices: Optional[np.ndarray] = None,
+    gt_src_indices: Optional[Union[np.ndarray, dict]] = None,
     include_expression: bool = True,
     foscttm_chunk_size: int = 512,
 ) -> dict:
     """
-    Run the full primary metric battery on one aligned (sliceA, sliceB) pair.
+    Run legacy diagnostics and simulated match recovery on an aligned pair.
+    For real benchmark pairs use score_heldout_pair after alignment.
 
     pi has shape (n_A, n_B) as returned by hierarchical_pairwise_align(sliceA, sliceB).
     sim_axis indicates which slice is the simulated one (0 = sliceA, 1 = sliceB); pi
@@ -416,7 +449,8 @@ def evaluate_alignment(
     label_key : str     — obs column for cell-type labels (also tries label_key + '_clean').
     sim_axis : int      — 0 if sliceA is the simulated slice, 1 if sliceB is.
     mass_threshold : float — LTA: skip source cells below this fraction of mean mass.
-    gt_src_indices : array or None — override auto-extracted FOSCTTM ground truth.
+    gt_src_indices : index vector or load_simulation_truth output (use sim_axis=1
+        for the source-by-target benchmark plan).
     include_expression : bool — whether to compute expression_transfer_corr.
     foscttm_chunk_size : int — memory chunk for FOSCTTM inner loops.
 
@@ -462,7 +496,7 @@ def evaluate_alignment(
     if gt_src_indices is None:
         gt_arr = _extract_gt_indices(sim_slice)
     else:
-        gt_arr = np.asarray(gt_src_indices, dtype=np.int64)
+        gt_arr = gt_src_indices
 
     if gt_arr is not None:
         f = foscttm(pi_oriented.T, gt_arr, chunk_size=foscttm_chunk_size)
@@ -500,7 +534,7 @@ def calculate_performance_metrics(
     radius: float = 100.0,
     use_gpu: bool = True,
     mass_threshold: float = 0.0,
-    gt_src_indices: Optional[np.ndarray] = None,
+    gt_src_indices: Optional[Union[np.ndarray, dict]] = None,
     foscttm_chunk_size: int = 512,
 ) -> Dict:
     """
@@ -510,11 +544,12 @@ def calculate_performance_metrics(
     and sliceB = simulated (cols).  FOSCTTM ground-truth indices are auto-extracted
     from sliceB.uns when sliceB was produced by simulate_adjacent_slice.
 
-    PRIMARY metrics (objective-independent, main benchmark table):
-        'lta', 'lta_detail'
+    SIMULATION metrics:
+        'top1', 'top1_A_to_B', 'top1_B_to_A'
         'foscttm', 'foscttm_A_to_B', 'foscttm_B_to_A'  (None if no gt available)
 
-    SUPPLEMENTARY metrics (biased; components of INCENT's objective):
+    SUPPLEMENTARY diagnostics:
+        'lta', 'lta_detail'
         'initial_obj_neighbor', 'final_obj_neighbor'
         'initial_obj_gene', 'final_obj_gene'
         'initial_cell_type_match', 'final_cell_type_match'
@@ -531,7 +566,7 @@ def calculate_performance_metrics(
     radius : float — neighbourhood radius for JSD computation.
     use_gpu : bool
     mass_threshold : float — LTA mass threshold.
-    gt_src_indices : array or None — override auto-extracted FOSCTTM ground truth.
+    gt_src_indices : index vector or load_simulation_truth output.
     foscttm_chunk_size : int
     """
     final_pi = np.asarray(final_pi, dtype=np.float64)
@@ -567,7 +602,7 @@ def calculate_performance_metrics(
 
     results: Dict = {}
 
-    # ── PRIMARY: LTA ──────────────────────────────────────────────────────────
+    # ── SUPPLEMENTARY: LTA ────────────────────────────────────────────────────
     if (sliceA is not None and sliceB is not None
             and "cell_type_annot" in sliceA.obs.columns
             and "cell_type_annot" in sliceB.obs.columns):
@@ -590,7 +625,7 @@ def calculate_performance_metrics(
     if gt_src_indices is not None:
         results.update(foscttm(
             final_pi,
-            np.asarray(gt_src_indices, dtype=np.int64),
+            gt_src_indices,
             chunk_size=foscttm_chunk_size,
         ))
     else:

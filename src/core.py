@@ -320,6 +320,7 @@ def hierarchical_pairwise_align(
     label_key: str = "cell_type_annot",
     visualize_clusters: bool = False,
     verbose: bool = False,
+    return_footprint: bool = False,
     **kwargs
 ):
     """
@@ -379,8 +380,15 @@ def hierarchical_pairwise_align(
             inside the detected overlap footprint. Ablation:
             "w/o confidence weighting".
 
-    Returns the cell-level alignment pi.
+        return_footprint: Return (pi, footprint) for scoring. The source and
+            target masks are in input order before empty-mask replacement.
+            They are None if detection was skipped or rasterization failed.
+
+    Returns the cell-level alignment pi by default.
     """
+    footprint = dict(source=None, target=None, empty=None, coarse_fallback=False,
+                     skipped=skip_shared_region_detection)
+
     if verbose:
         print("--- [HOT] Step 1: Clustering Cells into Mesoregions ---")
     if coarsen_scale is not None:
@@ -472,12 +480,13 @@ def hierarchical_pairwise_align(
         if verbose:
             print("--- [HOT] Skipping shared-region detection (ablation): "
                   "solving cell-level FGW over the full cell sets ---")
-        return _align_full_slices_with_cluster_prior(
+        pi = _align_full_slices_with_cluster_prior(
             sliceA, sliceB, labelsA, labelsB, Pi_cluster, centroidsA, centroidsB,
             alpha=alpha, beta=beta, gamma=gamma, numItermax=numItermax,
             use_gpu=use_gpu, spatial_key=spatial_key, verbose=verbose,
             use_cluster_warm_start=use_cluster_warm_start, **kwargs
         )
+        return (pi, footprint) if return_footprint else pi
 
     # We now prepare the injection into standard cell-level pairwise_align
     if verbose:
@@ -624,14 +633,14 @@ def hierarchical_pairwise_align(
         overlap_mask_A = overlap_mask[tuple(grid_A.T)]
         overlap_mask_B = overlap_mask[tuple(grid_B.T)]
         
-        # Fallback if overlap vanishes perfectly
-        if not np.any(overlap_mask_A): overlap_mask_A[:] = True
-        if not np.any(overlap_mask_B): overlap_mask_B[:] = True
+        # Preserve the detector output even when refinement needs a full side.
+        footprint.update(source=overlap_mask_A, target=overlap_mask_B,
+                         empty=not (overlap_mask_A.any() and overlap_mask_B.any()))
         
         # 3. Supplying ONLY the shadow slices to the final OT pipeline
         # Within the shadow, apply decaying weights from the previously matched biological core
-        idx_A_shadow = np.where(overlap_mask_A)[0]
-        idx_B_shadow = np.where(overlap_mask_B)[0]
+        idx_A_shadow = np.flatnonzero(overlap_mask_A) if overlap_mask_A.any() else np.arange(sliceA.n_obs)
+        idx_B_shadow = np.flatnonzero(overlap_mask_B) if overlap_mask_B.any() else np.arange(sliceB.n_obs)
         
         sliceA_shadow = sliceA[idx_A_shadow].copy()
         sliceB_shadow = sliceB[idx_B_shadow].copy()
@@ -703,7 +712,7 @@ def hierarchical_pairwise_align(
         grid_A, grid_B = np.ix_(idx_A_shadow, idx_B_shadow)
         pi_full_final[grid_A, grid_B] = pi_shadow_final
 
-        return pi_full_final
+        return (pi_full_final, footprint) if return_footprint else pi_full_final
         
     except Exception as e:
         import traceback
@@ -716,7 +725,8 @@ def hierarchical_pairwise_align(
             RuntimeWarning,
             stacklevel=2,
         )
-        return pi_full
+        footprint["coarse_fallback"] = True
+        return (pi_full, footprint) if return_footprint else pi_full
 
 
 def align_multiple_slices(
