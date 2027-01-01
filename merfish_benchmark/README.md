@@ -303,7 +303,40 @@ source .venv/bin/activate
 python -m src.pilot registration --remaining
 ```
 
-Copy back `merfish_benchmark/registration_remaining_cuda.csv` with all 72 attempts. Repeat the last command to resume missing attempts. Keep any failures. For analysis, combine the two reports by pair ID and variant. Compare each stress test with the standard 50% pair from the same donor, seed and variant. The seed-0 standard references are in the focused report. Report when the correction stayed off and keep those outcomes in the comparison.
+Repeat the last command to resume missing attempts. Keep any failures.
+
+### Registration results across all 45 simulations
+
+All [72 remaining](registration_remaining_cuda.csv) and [18 focused](registration_focused_cuda.csv) runs completed on CUDA without warnings, skipped detection, empty masks or coarse fallbacks. The [paired table](registration_paired.csv) joins the reports to the simulation design by pair ID. Each pair has equal weight. Top-1 increased on 35 pairs, was unchanged on seven and fell on three. The correction activated on 38 pairs. The seven inactive cases remain in all summaries.
+
+| Condition | Original top-1 | Corrected top-1 | cFOSCTTM, original → corrected | Active | Corrected top-1 range across seeds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard 25% | 51.40% | 94.38% | 0.2331 → 0.0218 | 9/9 | 93.81–95.14% |
+| Standard 50% | 77.56% | 94.02% | 0.1072 → 0.0240 | 9/9 | 93.33–94.82% |
+| Standard 75% | 79.60% | 93.82% | 0.0933 → 0.0196 | 9/9 | 93.45–94.54% |
+| Astrocyte depletion | 78.20% | 94.51% | 0.1018 → 0.0169 | 9/9 | 94.29–94.67% |
+| Strong warp | 69.97% | 69.17% | 0.1430 → 0.1468 | 2/9 | 58.58–84.43% |
+| All | 71.35% | 89.18% | 0.1357 → 0.0458 | 38/45 | 87.07–92.06% |
+
+Seed ranges use the minimum and maximum of three seed means, averaging donors within seed. Mean top-1 across all conditions changed from 70.90% to 92.43% on donor 8, 79.77% to 93.20% on donor 10 and 63.37% to 81.92% on donor 2. The 45 pairs reuse three parent sections. Across the 27 standard simulations alone, mean top-1 rose from 69.52% to 94.07%. Mean true-pair retention across all conditions rose from 73.39% to 91.89%. Mean wall time fell from 44.66 to 33.66 seconds. The largest PyTorch allocation was 15,260.3 MiB.
+
+For each stress pair, subtract the standard 50% top-1 for the same donor, seed and variant. The paired table records these changes in percentage points and identifies the reference pair. Astrocyte depletion changed mean recovery by +0.63 points for original and +0.49 for corrected INCENT. Tripling the warp changed it by −7.60 and −24.85 points respectively. These contrasts compare each variant against its own standard result.
+
+**Strong-warp limitation.** The correction stayed off on seven warped pairs and reduced top-1 on both others (seed 2, donors 8 and 10, −1.60 and −5.57 points). The only other decline was the standard 50% case on donor 10, seed 2 (−1.59 points). Keep the threshold fixed for these test results.
+
+On donor 2, seed 1, both warped runs retained 0 of 7,463 true pairs despite nonempty masks. Top-1 was zero. The standard and warped targets shared cells, expression and labels. The number of reciprocal anchors was 6,494 in both, but the spatial inlier fraction fell from 80.52% to 29.26%. The majority check therefore kept the original alignment. This is a recovery failure even though the solver finished. The simulations support a benefit on standard crops and astrocyte depletion. They do not establish robustness to strong deformation or accuracy on real sections.
+
+### PASTE2 simulation comparison
+
+Run the nine focused pairs first on the 64 GB workstation with the existing Phase 4 environment and Phase 5 inputs. Use the [frozen PASTE2 setting](tuning_results.csv) of `s=0.75` for every pair, including the 25% and 50% crops. The true overlap is reserved for scoring. Use float64 distances on the shared 50 fitting PCs and the existing checked EMD adapter.
+
+```bash
+git pull --ff-only
+source .venv/bin/activate
+python -m src.pilot paste2 --focused
+```
+
+Return `merfish_benchmark/paste2_focused_cpu.csv`, including any failures. The worker uses CPU, with 48 GiB and one hour per pair. Repeat the last command after an interruption to run missing pairs. Review completion, transported mass, EMD retries and paired recovery against both INCENT variants before running `python -m src.pilot paste2 --remaining` for the other 36 pairs. CPU and CUDA timings use different hardware.
 
 ### Donor 11 hemisphere imbalance
 

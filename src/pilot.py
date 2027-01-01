@@ -300,8 +300,9 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
     pending = list(indices)
     registration = method == "INCENT" and case in ("original", "corrected")
     if pair_id is not None:
-        if not registration or not full or (donor, pair_id) not in _simulation_pairs():
-            raise ValueError("Expected a full registration test pair.")
+        baseline = method == "PASTE2" and case == "frozen"
+        if not (registration or baseline) or not full or (donor, pair_id) not in _simulation_pairs():
+            raise ValueError("Expected a full simulation test pair.")
     elif donor not in tuning.TUNING_CROPS or (full and donor != tuning.PILOT_DONOR and not registration):
         raise ValueError("Use a tuning donor and reserve the full pilot for donor 12.")
     if not pending or len(set(pending)) != len(pending) or any(
@@ -596,6 +597,25 @@ def _simulation_pairs(*, focused=None):
             for r in pairs.itertuples()}
 
 
+def paste2_simulations():
+    """Run the selected PASTE2 baseline without using the test overlap as an input."""
+    parser = argparse.ArgumentParser(prog="python -m src.pilot paste2")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--focused", action="store_true", help="Run the nine seed-0 standard pairs.")
+    mode.add_argument("--remaining", action="store_true", help="Run the other 36 pairs.")
+    args = parser.parse_args(sys.argv[2:])
+    _, _, _, index, params = next(job for job in _workstation_jobs()
+                                  if job[:2] == ("full", "PASTE2"))
+    os.environ["NUMBA_CACHE_DIR"] = str(LOCAL / "numba")
+    _add_packages("PASTE2")
+    from paste2 import PASTE2, model_selection  # Check installation before launching workers.
+
+    pairs = _simulation_pairs(focused=args.focused)
+    stage = "focused" if args.focused else "remaining"
+    path = RESULTS.with_name(f"paste2_{stage}_cpu.csv")
+    _run_comparisons("PASTE2", index, {"frozen": params}, pairs, path, "cpu", full=True, resume=True)
+
+
 def registration():
     """Paired INCENT diagnostics. Never enter the frozen grid or workstation table."""
     import torch
@@ -619,27 +639,42 @@ def registration():
     else:
         pairs = {(d, None): tuning.crop_sizes(d, full=not args.reduced) for d in tuning.TUNING_CROPS}
     path = RESULTS.with_name(f"registration_{stage}.csv")
+    variants = {case: dict(gamma=0.25, numItermaxEmd=1_000_000,
+                           refine_footprint=case == "corrected", footprint_only=args.masks)
+                for case in ("original", "corrected")}
+    rows = _run_comparisons("INCENT", 3, variants, pairs, path, device, full=not args.reduced,
+                            resume=simulation)
+    if simulation:
+        scores = pd.DataFrame(rows).pivot(index="pair_id", columns="case", values="top1")
+        print("Top-1 change in percentage points")
+        print((100 * (scores.corrected - scores.original)).round(2).to_string())
+    elif not args.masks:
+        _registration_checks(rows)
+
+
+def _run_comparisons(method, index, variants, pairs, path, device, *, full, resume):
+    """Checkpoint each attempt separately from the tuning and workstation tables."""
+    import torch
+
     rows = []
-    if simulation and path.exists():
+    if resume and path.exists():
         rows = pd.read_csv(path, float_precision="round_trip").to_dict("records")
     completed = {(r["pair_id"], r["case"]): r for r in rows}
     if len(completed) != len(rows) or any((r["donor"], r["pair_id"]) not in pairs
-                                         or r["case"] not in ("original", "corrected") for r in rows):
+                                         or r["case"] not in variants for r in rows):
         raise ValueError("Unexpected or duplicate simulation trials.")
     for (donor, pair_id), sizes in pairs.items():
-        for case in ("original", "corrected"):
-            params = dict(gamma=0.25, numItermaxEmd=1_000_000,
-                          refine_footprint=case == "corrected", footprint_only=args.masks)
+        for case, params in variants.items():
             prior = completed.get((pair_id, case))
             if prior is not None:
                 if (json.loads(prior["parameters"]) != params or prior["device"] != device
-                        or prior["method"] != "INCENT" or not prior["full"]
+                        or prior["method"] != method or prior["setting"] != index or prior["full"] != full
                         or (prior["status"] == "ok" and any(prior[k] != v for k, v in sizes.items()))):
                     raise ValueError(f"Stale simulation record for {pair_id} {case}.")
                 print("Already recorded", pair_id, case, prior["status"])
                 continue
-            print("Running", stage, pair_id or donor, case, flush=True)
-            row, = run("INCENT", donor, [3], full=not args.reduced, case=case, device=device,
+            print("Running", method, pair_id or donor, case, flush=True)
+            row, = run(method, donor, [index], full=full, case=case, device=device,
                        params=params, pair_id=pair_id)
             if row["status"] == "ok" and any(row[k] != v for k, v in sizes.items()):
                 raise ValueError("Unexpected crop sizes.")
@@ -649,29 +684,29 @@ def registration():
             tmp = path.with_suffix(".tmp")
             pd.DataFrame(rows).to_csv(tmp, index=False, lineterminator="\n")
             tmp.replace(path)
-            print(row["status"], "retention", row.get("retention"), "top-1", row.get("top1"),
+            metric = "retention" if method == "INCENT" else "mass"
+            print(row["status"], metric, row.get(metric), "top-1", row.get("top1"),
                   row.get("error", ""), flush=True)
-    print("Registration report:", path)
+    print("Report:", path)
     if any(row["status"] != "ok" for row in rows):
         raise SystemExit("Some trials failed or hit an iteration limit. Inspect the report before comparing.")
-    if simulation:
-        # Describe every held-out difference, without applying a tuning rule.
-        scores = pd.DataFrame(rows).pivot(index="pair_id", columns="case", values="top1")
-        print("Top-1 change in percentage points")
-        print((100 * (scores.corrected - scores.original)).round(2).to_string())
-    elif not args.masks:
-        checks = []
-        for old, new in zip(rows[::2], rows[1::2]):
-            improved = (new["top1"] > old["top1"] and new["foscttm"] <= old["foscttm"]
-                        and new["retention"] >= old["retention"]
-                        and all(new[k] >= old[k] for k in ("source_overlap_iou", "target_overlap_iou")))
-            checks.append(improved)
-            print(f"Donor {old['donor']} top-1 change {100 * (new['top1'] - old['top1']):+.2f} pp",
-                  "passed" if improved else "review")
-        if all(checks):
-            print("All three tuning comparisons passed. Keep the corrected variant separate for testing.")
-        else:
-            print("Mixed tuning results. Keep the original method and review the affected pairs.")
+    return rows
+
+
+def _registration_checks(rows):
+    """Apply the decision rule only to tuning runs."""
+    checks = []
+    for old, new in zip(rows[::2], rows[1::2]):
+        improved = (new["top1"] > old["top1"] and new["foscttm"] <= old["foscttm"]
+                    and new["retention"] >= old["retention"]
+                    and all(new[k] >= old[k] for k in ("source_overlap_iou", "target_overlap_iou")))
+        checks.append(improved)
+        print(f"Donor {old['donor']} top-1 change {100 * (new['top1'] - old['top1']):+.2f} pp",
+              "passed" if improved else "review")
+    if all(checks):
+        print("All three tuning comparisons passed. Keep the corrected variant separate for testing.")
+    else:
+        print("Mixed tuning results. Keep the original method and review the affected pairs.")
 
 
 def workstation():
@@ -736,6 +771,9 @@ def workstation():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["paste2"]:
+        paste2_simulations()
+        raise SystemExit(0)
     if sys.argv[1:] == ["donor11"]:
         donor11_masks()
         raise SystemExit(0)
