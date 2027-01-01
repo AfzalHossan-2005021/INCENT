@@ -1,4 +1,4 @@
-"""Isolate each solver and keep workstation reruns and focused tests separate from tuning."""
+"""Isolate each solver and keep workstation reruns and simulation tests separate from tuning."""
 import argparse
 import contextlib
 import json
@@ -300,8 +300,8 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
     pending = list(indices)
     registration = method == "INCENT" and case in ("original", "corrected")
     if pair_id is not None:
-        if not registration or not full or (donor, pair_id) not in _focused_pairs():
-            raise ValueError("Expected a full focused registration pair.")
+        if not registration or not full or (donor, pair_id) not in _simulation_pairs():
+            raise ValueError("Expected a full registration test pair.")
     elif donor not in tuning.TUNING_CROPS or (full and donor != tuning.PILOT_DONOR and not registration):
         raise ValueError("Use a tuning donor and reserve the full pilot for donor 12.")
     if not pending or len(set(pending)) != len(pending) or any(
@@ -575,18 +575,20 @@ def donor11_masks():
     pd.DataFrame(rows).to_csv(RESULTS.with_name("donor11_footprints.csv"), index=False, lineterminator="\n")
 
 
-def _focused_pairs():
-    """Use the nine prespecified standard seed-0 test pairs, without selecting by score."""
+def _simulation_pairs(*, focused=None):
+    """Validate the full design before splitting off the nine seed-0 standard pairs."""
     table = pd.read_csv(synthesize.SIMULATION_PAIRS)
-    pairs = table[table.focused]
-    expected = {(d, s) for d in (8, 10, 2) for s in (0.25, 0.50, 0.75)}
-    if (len(pairs) != 9 or not pairs.pair_id.is_unique or not pairs.seed.eq(0).all()
-            or not pairs.condition.eq("standard").all()
-            or set(zip(pairs.donor_id, pairs.nominal_overlap)) != expected):
-        raise ValueError("Check the focused pairs in simulation_pairs.csv.")
+    conditions = [(s, "standard") for s in (0.25, 0.50, 0.75)]
+    conditions += [(0.50, "strong_warp"), (0.50, "class_imbalance")]
+    expected = {(d, seed, s, c) for d in (8, 10, 2) for seed in range(3) for s, c in conditions}
+    observed = set(zip(table.donor_id, table.seed, table.nominal_overlap, table.condition))
+    if (len(table) != len(expected) or not table.pair_id.is_unique or observed != expected
+            or not table.focused.equals(table.seed.eq(0) & table.condition.eq("standard"))):
+        raise ValueError("Check the simulation design in simulation_pairs.csv.")
+    pairs = table if focused is None else table[table.focused == focused]
     sections = pd.read_csv(synthesize.SECTION_INVENTORY, index_col="section").loc[pairs.section]
     if not sections.split.eq("test").all() or sections.donor_id.tolist() != pairs.donor_id.tolist():
-        raise ValueError("Focused pairs must use the listed test donors.")
+        raise ValueError("Simulation pairs must use the listed test donors.")
     for path in [synthesize.SIMULATION_DATA, *(ROOT / f for f in sections.source_file.unique())]:
         if not path.is_file():
             raise FileNotFoundError(f"Missing {path}. Extract phase5-inputs.zip from the repository root.")
@@ -604,24 +606,26 @@ def registration():
     mode.add_argument("--masks", action="store_true", help="Check full CPU footprints without fine alignment.")
     mode.add_argument("--cpu", action="store_true", help="Use CPU for full end-to-end comparisons.")
     mode.add_argument("--focused", action="store_true", help="Compare both versions on nine full test pairs on CUDA.")
+    mode.add_argument("--remaining", action="store_true", help="Compare both versions on the other 36 pairs on CUDA.")
     args = parser.parse_args(sys.argv[2:])
     device = "cpu" if args.reduced or args.masks or args.cpu else "cuda"
     if device == "cuda" and not torch.cuda.is_available():
         parser.error("Full validation requires CUDA. Use --reduced or --masks for local checks.")
     stage = "reduced" if args.reduced else "masks" if args.masks else device
-    if args.focused:
-        stage = "focused_cuda"
-        pairs = _focused_pairs()
+    simulation = args.focused or args.remaining
+    if simulation:
+        stage = "focused_cuda" if args.focused else "remaining_cuda"
+        pairs = _simulation_pairs(focused=args.focused)
     else:
         pairs = {(d, None): tuning.crop_sizes(d, full=not args.reduced) for d in tuning.TUNING_CROPS}
     path = RESULTS.with_name(f"registration_{stage}.csv")
     rows = []
-    if args.focused and path.exists():
+    if simulation and path.exists():
         rows = pd.read_csv(path, float_precision="round_trip").to_dict("records")
     completed = {(r["pair_id"], r["case"]): r for r in rows}
     if len(completed) != len(rows) or any((r["donor"], r["pair_id"]) not in pairs
                                          or r["case"] not in ("original", "corrected") for r in rows):
-        raise ValueError("Unexpected or duplicate focused trials.")
+        raise ValueError("Unexpected or duplicate simulation trials.")
     for (donor, pair_id), sizes in pairs.items():
         for case in ("original", "corrected"):
             params = dict(gamma=0.25, numItermaxEmd=1_000_000,
@@ -631,7 +635,7 @@ def registration():
                 if (json.loads(prior["parameters"]) != params or prior["device"] != device
                         or prior["method"] != "INCENT" or not prior["full"]
                         or (prior["status"] == "ok" and any(prior[k] != v for k, v in sizes.items()))):
-                    raise ValueError(f"Stale focused record for {pair_id} {case}.")
+                    raise ValueError(f"Stale simulation record for {pair_id} {case}.")
                 print("Already recorded", pair_id, case, prior["status"])
                 continue
             print("Running", stage, pair_id or donor, case, flush=True)
@@ -650,7 +654,7 @@ def registration():
     print("Registration report:", path)
     if any(row["status"] != "ok" for row in rows):
         raise SystemExit("Some trials failed or hit an iteration limit. Inspect the report before comparing.")
-    if args.focused:
+    if simulation:
         # Describe every held-out difference, without applying a tuning rule.
         scores = pd.DataFrame(rows).pivot(index="pair_id", columns="case", values="top1")
         print("Top-1 change in percentage points")

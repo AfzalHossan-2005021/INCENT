@@ -29,7 +29,8 @@
 
 ## 5. Compare methods and isolate each contribution in mouse data
 
-- [ ] Run the [focused registration ablation](merfish_benchmark/README.md#focused-registration-ablation) with `python -m src.pilot registration --focused`. Report all 18 attempts on the nine seed-0 test pairs. Keep both variants separate and do not retune on the results.
+- [x] [Verified all 18 focused CUDA runs](merfish_benchmark/README.md#focused-registration-ablation). Top-1 improved on all nine seed-0 pairs from three held-out donors. Mean top-1 rose from 80.14% to 93.86%. The largest gains were at 25% overlap.
+- [ ] Run [both variants on the remaining 36 simulations](merfish_benchmark/README.md#remaining-registration-simulations) with `python -m src.pilot registration --remaining`. Combine the 72 attempts with the 18 focused results. Report failures, correction activation, seed variation and paired stress-test changes without retuning.
 - [x] [Checked donor 11 hemisphere imbalance](merfish_benchmark/README.md#donor-11-hemisphere-imbalance) separately on full CPU masks. Balanced and unbalanced solvers both selected about half of slice 1. Their target masks disagreed most for 2 → 1. Anatomical correctness is unresolved.
 - [ ] **12** Run [INCENT](scripts/run_incent.ipynb), [moscot](scripts/run_moscot.ipynb), [STalign](scripts/run_stalign.ipynb), PASTE2 and [RAFT-UP](https://github.com/L1feiyu/raftup_repo) on 45 simulations and 18 real pairs. Log hardware, wall time, peak process RAM, GPU memory and solver status. Report failures, empty footprints and coarse fallbacks separately.
 - [ ] **13** On the nine focused pairs, add expression-only FGW (`pairwise_align` with β = γ = 0), [PASTE and CAST](scripts/run_moscot.ipynb) and [SLAT](https://slat.readthedocs.io/en/latest/tutorials/basic_usage.html). Include PRECAST, SPACEL, Spateo and GPSA if they return matches or aligned coordinates from the same inputs within budget. Document each exclusion.

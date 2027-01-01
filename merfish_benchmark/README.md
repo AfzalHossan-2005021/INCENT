@@ -261,7 +261,26 @@ For local reproduction, append `--masks` for full CPU masks only or `--reduced` 
 
 ### Focused registration ablation
 
-Compare the same two variants on the nine [focused simulations](simulation_pairs.csv) from donors 8, 10 and 2. Each has three standard overlaps at seed 0. Keep all cells, the 299 fitting genes and the same solver settings. Only `refine_footprint` changes. Record the original and corrected arms even when the correction stays off. Keep failures and report every paired difference without selecting settings on test donors.
+All [18 CUDA runs](registration_focused_cuda.csv) completed without warnings, empty masks or coarse fallbacks. The nine [focused simulations](simulation_pairs.csv) use three held-out donors at seed 0. Both arms used all cells, the same 299 fitting genes, `gamma=0.25` and `numItermaxEmd=1_000_000`. Only `refine_footprint` changed. The correction activated on every pair.
+
+| Nominal overlap | Original top-1 | Corrected top-1 | Change (pp) | cFOSCTTM | True pairs retained |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 25% | 62.20% | 94.17% | +31.98 | 0.1843 → 0.0206 | 64.05% → 97.05% |
+| 50% | 90.92% | 93.93% | +3.00 | 0.0370 → 0.0235 | 92.86% → 97.28% |
+| 75% | 87.29% | 93.48% | +6.19 | 0.0548 → 0.0197 | 89.33% → 97.13% |
+| All | 80.14% | 93.86% | +13.72 | 0.0920 → 0.0213 | 82.08% → 97.16% |
+
+Each pair has equal weight. Arrows show original → corrected. Changes use unrounded scores. Top-1 improved most at 25% overlap for each donor. The table below gives the paired top-1 changes in percentage points.
+
+| Donor | 25% | 50% | 75% | Mean |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | +50.46 | +1.57 | +11.46 | +21.16 |
+| 10 | +23.05 | +2.48 | +2.77 | +9.43 |
+| 2 | +22.42 | +4.96 | +4.34 | +10.58 |
+
+All nine pairs improved on cFOSCTTM, retention and both overlap IoUs. Mean source IoU rose from 0.578 to 0.866 and target IoU from 0.600 to 0.876. Mean wall time fell from 46.44 to 28.98 seconds. Peak PyTorch allocation increased in six comparisons and reached 15,256.1 MiB across the runs. The three crops per donor share a parent section and target. These results cover one simulation seed and do not establish performance on real sections.
+
+#### Reproduce the focused runs
 
 Copy `data/phase5-inputs.zip` to `~/Downloads/` on Ubuntu separately. Git ignores the archive. It contains `data/merfish_benchmark/simulations.h5` and the three parent sections from the section inventory. From the repository root, run
 
@@ -273,6 +292,18 @@ python -m src.pilot registration --focused
 ```
 
 The runner saves each of 18 attempts in `merfish_benchmark/registration_focused_cuda.csv`. Repeat the last command to resume missing attempts. It preserves recorded failures and returns a nonzero exit status if any attempt failed or reached an iteration limit. Bring back the CSV even if some trials failed. Logs are in `data/phase4/workstation/`.
+
+### Remaining registration simulations
+
+Use the already extracted Phase 5 inputs on Ubuntu. Keep both variants and their settings unchanged. The remaining 36 pairs include 18 standard crops at seeds 1 and 2, nine strong warps and nine class-imbalance tests at seeds 0–2. The command excludes the nine focused pairs.
+
+```bash
+git pull --ff-only
+source .venv/bin/activate
+python -m src.pilot registration --remaining
+```
+
+Copy back `merfish_benchmark/registration_remaining_cuda.csv` with all 72 attempts. Repeat the last command to resume missing attempts. Keep any failures. For analysis, combine the two reports by pair ID and variant. Compare each stress test with the standard 50% pair from the same donor, seed and variant. The seed-0 standard references are in the focused report. Report when the correction stayed off and keep those outcomes in the comparison.
 
 ### Donor 11 hemisphere imbalance
 
