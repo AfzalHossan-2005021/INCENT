@@ -1,4 +1,4 @@
-"""Phase 4. Isolate each solver and keep workstation reruns separate from tuning."""
+"""Isolate each solver and keep workstation reruns and focused tests separate from tuning."""
 import argparse
 import contextlib
 import json
@@ -16,7 +16,7 @@ import pandas as pd
 import psutil
 from scipy import sparse
 
-from . import tuning
+from . import synthesize, tuning
 from .core import hierarchical_pairwise_align
 from .evaluation import footprint_scores, foscttm
 
@@ -232,14 +232,17 @@ def _mask_scores(masks, truth):
     return result
 
 
-def trial(method, donor, index, full, cache, *, device="cpu", params=None):
+def trial(method, donor, index, full, cache, *, device="cpu", params=None, pair_id=None):
     import torch
 
     params = SETTINGS[method][index] if params is None else params
     np.random.seed(tuning.TUNING_SEED)
     random.seed(tuning.TUNING_SEED)
     torch.manual_seed(tuning.TUNING_SEED)
-    a, b = tuning.tuning_pair(donor, full=full)
+    if pair_id is None:
+        a, b = tuning.tuning_pair(donor, full=full)
+    else:
+        a, b = synthesize.load_simulation(pair_id)
     result = dict(method=method, donor=donor, setting=index, parameters=params,
                   full=full, n_source=a.n_obs, n_target=b.n_obs)
     if device == "cuda":
@@ -258,7 +261,8 @@ def trial(method, donor, index, full, cache, *, device="cpu", params=None):
                     raise ValueError("Invalid plan shape or total mass.")
                 result["mass"] = mass
             if params.get("cost") != "glmpca":
-                truth = tuning.tuning_pair(donor, truth=True, full=full)
+                truth = (tuning.tuning_pair(donor, truth=True, full=full) if pair_id is None
+                         else synthesize.load_simulation_truth(pair_id))
                 if "refine_footprint" in params:
                     result.update(_mask_scores(cache.pop("footprint"), truth))
                 if pi is not None:
@@ -286,7 +290,7 @@ def _result_path(method, donor, index, full):
     return LOCAL / f"{method}-{donor}-{stage}-{index}.json"
 
 
-def run(method, donor, indices=None, *, full=False, case=None, device="cpu", params=None):
+def run(method, donor, indices=None, *, full=False, case=None, device="cpu", params=None, pair_id=None):
     """Isolate the solver, cap its resources and retain failures as trial records."""
     if indices is None:
         if full:
@@ -295,7 +299,10 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
         indices = [1, 2, 3, 0] if method == "PASTE2" else range(len(SETTINGS[method]))
     pending = list(indices)
     registration = method == "INCENT" and case in ("original", "corrected")
-    if donor not in tuning.TUNING_CROPS or (full and donor != tuning.PILOT_DONOR and not registration):
+    if pair_id is not None:
+        if not registration or not full or (donor, pair_id) not in _focused_pairs():
+            raise ValueError("Expected a full focused registration pair.")
+    elif donor not in tuning.TUNING_CROPS or (full and donor != tuning.PILOT_DONOR and not registration):
         raise ValueError("Use a tuning donor and reserve the full pilot for donor 12.")
     if not pending or len(set(pending)) != len(pending) or any(
             i not in range(len(SETTINGS[method])) for i in pending):
@@ -311,7 +318,7 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
                OPENBLAS_NUM_THREADS=threads, MKL_NUM_THREADS=threads,
                OMP_NUM_THREADS=threads, PYTHONHASHSEED=str(tuning.TUNING_SEED), MPLBACKEND="Agg",
                JAX_PLATFORMS="cpu", PYTHONUTF8="1", INCENT_DEVICE=device,
-               INCENT_PARAMS=json.dumps(params))
+               INCENT_PARAMS=json.dumps(params), INCENT_PAIR_ID=pair_id or "")
     if device == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
     else:
@@ -320,7 +327,7 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
     while pending:
         stage = "full" if full else "reduced"
         cmd = [sys.executable, "-m", "src.pilot", method, str(donor), stage, *map(str, pending)]
-        name = f"{method}-{donor}-{case or stage}-" + "_".join(map(str, pending))
+        name = f"{method}-{pair_id or donor}-{case or stage}-" + "_".join(map(str, pending))
         progress = out_dir / f"{name}.jsonl"
         with (out_dir / f"{name}.log").open("a", encoding="utf8") as log, progress.open("w") as out:
             proc = subprocess.Popen(cmd, env=env, cwd=ROOT, stdout=out, stderr=log)
@@ -364,6 +371,8 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
                              peak_mib=round(peak, 1), private_mib=round(private, 1),
                              seconds=round(time.monotonic() - start, 2)))
         if case:
+            if pair_id is not None:
+                rows[0]["pair_id"] = pair_id
             # Linux exposes current RSS, so include the parent's peak samples.
             rows[0]["peak_mib"] = max(rows[0]["peak_mib"], round(peak, 1))
             rows[0].update(wall_seconds=round(time.monotonic() - launched, 2),
@@ -566,6 +575,25 @@ def donor11_masks():
     pd.DataFrame(rows).to_csv(RESULTS.with_name("donor11_footprints.csv"), index=False, lineterminator="\n")
 
 
+def _focused_pairs():
+    """Use the nine prespecified standard seed-0 test pairs, without selecting by score."""
+    table = pd.read_csv(synthesize.SIMULATION_PAIRS)
+    pairs = table[table.focused]
+    expected = {(d, s) for d in (8, 10, 2) for s in (0.25, 0.50, 0.75)}
+    if (len(pairs) != 9 or not pairs.pair_id.is_unique or not pairs.seed.eq(0).all()
+            or not pairs.condition.eq("standard").all()
+            or set(zip(pairs.donor_id, pairs.nominal_overlap)) != expected):
+        raise ValueError("Check the focused pairs in simulation_pairs.csv.")
+    sections = pd.read_csv(synthesize.SECTION_INVENTORY, index_col="section").loc[pairs.section]
+    if not sections.split.eq("test").all() or sections.donor_id.tolist() != pairs.donor_id.tolist():
+        raise ValueError("Focused pairs must use the listed test donors.")
+    for path in [synthesize.SIMULATION_DATA, *(ROOT / f for f in sections.source_file.unique())]:
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing {path}. Extract phase5-inputs.zip from the repository root.")
+    return {(r.donor_id, r.pair_id): dict(n_source=r.n_source, n_target=r.n_target, matches=r.n_shared)
+            for r in pairs.itertuples()}
+
+
 def registration():
     """Paired INCENT diagnostics. Never enter the frozen grid or workstation table."""
     import torch
@@ -575,22 +603,42 @@ def registration():
     mode.add_argument("--reduced", action="store_true", help="Run both versions on 1,000 cells per side on CPU.")
     mode.add_argument("--masks", action="store_true", help="Check full CPU footprints without fine alignment.")
     mode.add_argument("--cpu", action="store_true", help="Use CPU for full end-to-end comparisons.")
+    mode.add_argument("--focused", action="store_true", help="Compare both versions on nine full test pairs on CUDA.")
     args = parser.parse_args(sys.argv[2:])
     device = "cpu" if args.reduced or args.masks or args.cpu else "cuda"
     if device == "cuda" and not torch.cuda.is_available():
         parser.error("Full validation requires CUDA. Use --reduced or --masks for local checks.")
     stage = "reduced" if args.reduced else "masks" if args.masks else device
+    if args.focused:
+        stage = "focused_cuda"
+        pairs = _focused_pairs()
+    else:
+        pairs = {(d, None): tuning.crop_sizes(d, full=not args.reduced) for d in tuning.TUNING_CROPS}
     path = RESULTS.with_name(f"registration_{stage}.csv")
     rows = []
-    for donor in tuning.TUNING_CROPS:
-        sizes = tuning.crop_sizes(donor, full=not args.reduced)
+    if args.focused and path.exists():
+        rows = pd.read_csv(path, float_precision="round_trip").to_dict("records")
+    completed = {(r["pair_id"], r["case"]): r for r in rows}
+    if len(completed) != len(rows) or any((r["donor"], r["pair_id"]) not in pairs
+                                         or r["case"] not in ("original", "corrected") for r in rows):
+        raise ValueError("Unexpected or duplicate focused trials.")
+    for (donor, pair_id), sizes in pairs.items():
         for case in ("original", "corrected"):
             params = dict(gamma=0.25, numItermaxEmd=1_000_000,
                           refine_footprint=case == "corrected", footprint_only=args.masks)
-            print("Running", stage, donor, case, flush=True)
-            row, = run("INCENT", donor, [3], full=not args.reduced, case=case, device=device, params=params)
+            prior = completed.get((pair_id, case))
+            if prior is not None:
+                if (json.loads(prior["parameters"]) != params or prior["device"] != device
+                        or prior["method"] != "INCENT" or not prior["full"]
+                        or (prior["status"] == "ok" and any(prior[k] != v for k, v in sizes.items()))):
+                    raise ValueError(f"Stale focused record for {pair_id} {case}.")
+                print("Already recorded", pair_id, case, prior["status"])
+                continue
+            print("Running", stage, pair_id or donor, case, flush=True)
+            row, = run("INCENT", donor, [3], full=not args.reduced, case=case, device=device,
+                       params=params, pair_id=pair_id)
             if row["status"] == "ok" and any(row[k] != v for k, v in sizes.items()):
-                raise ValueError("Unexpected tuning crop sizes.")
+                raise ValueError("Unexpected crop sizes.")
             row.update(parameters=json.dumps(params, sort_keys=True), torch_version=str(torch.__version__),
                        hardware=torch.cuda.get_device_name() if device == "cuda" else platform.processor())
             rows.append(row)
@@ -602,7 +650,12 @@ def registration():
     print("Registration report:", path)
     if any(row["status"] != "ok" for row in rows):
         raise SystemExit("Some trials failed or hit an iteration limit. Inspect the report before comparing.")
-    if not args.masks:
+    if args.focused:
+        # Describe every held-out difference, without applying a tuning rule.
+        scores = pd.DataFrame(rows).pivot(index="pair_id", columns="case", values="top1")
+        print("Top-1 change in percentage points")
+        print((100 * (scores.corrected - scores.original)).round(2).to_string())
+    elif not args.masks:
         checks = []
         for old, new in zip(rows[::2], rows[1::2]):
             improved = (new["top1"] > old["top1"] and new["foscttm"] <= old["foscttm"]
@@ -696,6 +749,7 @@ if __name__ == "__main__":
         with contextlib.redirect_stdout(sys.stderr):
             result = trial(method, int(donor), int(index), size == "full", cache=cache,
                            device=os.environ.get("INCENT_DEVICE", "cpu"),
+                           pair_id=os.environ.get("INCENT_PAIR_ID") or None,
                            params=json.loads(os.environ.get("INCENT_PARAMS", "null")))
         mem = psutil.Process().memory_info()
         result["peak_mib"] = round(getattr(mem, "peak_wset", mem.rss) / 2**20, 1)

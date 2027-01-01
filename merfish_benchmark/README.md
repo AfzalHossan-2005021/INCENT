@@ -238,16 +238,41 @@ Set `refine_footprint=True` in [hierarchical_pairwise_align](../src/core.py) to 
 
 The full CPU check stopped at the masks. Both source and target overlap IoU improved on each crop. Shuffling the target coordinates relative to the PCs with NumPy seed 42 rejected the correction on all three full crops. The [reduced runs](registration_reduced.csv) include final ranking on 1,000 cells per side. Both donor 3 runs warned about an ambiguous macro-overlap seed. Simulations share expression profiles across perturbed copies of cells. Distinct real sections may have much weaker reciprocal matches.
 
-For the next check, use the existing Ubuntu environment and Phase 4 inputs. Run from the repository root after pulling the changes.
+### Full tuning results on CUDA
+
+All [six full runs](registration_cuda.csv) completed on the RTX 5060 Ti with no warnings, empty masks or coarse fallbacks. Both versions used the higher EMD limit. The correction activated on each donor. The rule set before the run required higher top-1 and no worsening of cFOSCTTM, retention or either side's overlap IoU on each donor. All three comparisons passed.
+
+| Donor | Top-1 | cFOSCTTM | Pair retention | Source IoU | Target IoU |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 24.31% → 94.74% | 0.3780 → 0.0239 | 24.52% → 95.44% | 0.064 → 0.807 | 0.326 → 0.817 |
+| 12 | 33.27% → 93.73% | 0.3316 → 0.0222 | 33.74% → 95.70% | 0.223 → 0.870 | 0.352 → 0.858 |
+| 3 | 84.92% → 91.12% | 0.0657 → 0.0333 | 89.09% → 96.55% | 0.784 → 0.872 | 0.853 → 0.893 |
+
+Each cell shows original → corrected. Equal-weight donor means changed from 47.50% to 93.20% for top-1 and from 0.2584 to 0.0264 for cFOSCTTM. Wall time fell on donors 1 and 12 and rose from 51.29 to 55.70 seconds on donor 3. Peak PyTorch allocation reached 15,202.9 MiB. The original donor 1 retention differed sharply across CPU and CUDA runs (0.38% and 24.52%). Keep backend comparisons separate. Each tuning donor represents only one overlap level.
+
+To reproduce the tuning check, use the Ubuntu environment and Phase 4 inputs. This command rewrites the CUDA tuning report.
 
 ```bash
 source .venv/bin/activate
 python -m src.pilot registration
 ```
 
-The command compares both arms on all three full tuning crops and writes `merfish_benchmark/registration_cuda.csv`. Keep all six rows, including failures. The proposed decision rule requires higher top-1 on each donor, with no increase in cFOSCTTM or decrease in retention or either side's overlap IoU. Check warnings and resource use. If these checks pass, compare the correction as a separate variant against the frozen original on the nine focused simulations. If a pair fails or regresses, investigate that pair before expanding. Do not select settings on the test donors.
-
 For local reproduction, append `--masks` for full CPU masks only or `--reduced` for the paired CPU study. The optional `--cpu` runs full refinement on a high-memory CPU and writes a separate report. Keep devices separate.
+
+### Focused registration ablation
+
+Compare the same two variants on the nine [focused simulations](simulation_pairs.csv) from donors 8, 10 and 2. Each has three standard overlaps at seed 0. Keep all cells, the 299 fitting genes and the same solver settings. Only `refine_footprint` changes. Record the original and corrected arms even when the correction stays off. Keep failures and report every paired difference without selecting settings on test donors.
+
+Copy `data/phase5-inputs.zip` to `~/Downloads/` on Ubuntu separately. Git ignores the archive. It contains `data/merfish_benchmark/simulations.h5` and the three parent sections from the section inventory. From the repository root, run
+
+```bash
+git pull --ff-only
+source .venv/bin/activate
+unzip -n ~/Downloads/phase5-inputs.zip
+python -m src.pilot registration --focused
+```
+
+The runner saves each of 18 attempts in `merfish_benchmark/registration_focused_cuda.csv`. Repeat the last command to resume missing attempts. It preserves recorded failures and returns a nonzero exit status if any attempt failed or reached an iteration limit. Bring back the CSV even if some trials failed. Logs are in `data/phase4/workstation/`.
 
 ### Donor 11 hemisphere imbalance
 
