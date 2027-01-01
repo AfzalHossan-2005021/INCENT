@@ -487,6 +487,53 @@ def fit_weighted_rigid_transform(source_points, target_points, weights=None):
     return R, t
 
 
+def refine_footprint_pose(x, y, pcs_a, pcs_b, spacing):
+    """Try a rigid correction of aligned target y using shared fitting PCs only.
+
+    Reciprocal neighbors are hypotheses, not labels. Use least median residual
+    over 64 triples, then refit once on spatial inliers. Preserve the original
+    pose unless a strict majority agrees and the median residual improves.
+    Coordinates and spacing must be in the same physical units.
+    """
+    info = dict(pose_refined=False, anchors=0, inlier_fraction=0.0)
+    if min(len(x), len(y)) < 10:
+        return y, info
+    da, ab = cKDTree(pcs_b).query(pcs_a, k=2)
+    db, ba = cKDTree(pcs_a).query(pcs_b, k=2)
+    j = ab[:, 0]
+    i = np.flatnonzero((ba[j, 0] == np.arange(len(x))) &
+                       (da[:, 0] < da[:, 1]) & (db[j, 0] < db[j, 1]))
+    info["anchors"] = len(i)
+    if len(i) < 10:
+        return y, info
+    # Use match distances for a stable sampling order after row shuffles.
+    i = i[np.argsort(da[i, 0], kind="stable")]
+    a, b = x[i], y[j[i]]
+    rng = np.random.default_rng(42)
+    best = np.inf
+    inliers = None
+    for _ in range(64):
+        k = rng.choice(len(i), 3, replace=False)
+        if any(np.linalg.matrix_rank(z[k] - z[k[0]]) < 2 for z in (a, b)):
+            continue
+        R, t = fit_weighted_rigid_transform(b[k], a[k])
+        residual = np.linalg.norm(b @ R.T + t - a, axis=1)
+        median = np.median(residual)
+        if median < best:
+            best = median
+            inliers = residual <= 3 * spacing
+    if inliers is None or inliers.sum() < 3:
+        return y, info
+    R, t = fit_weighted_rigid_transform(b[inliers], a[inliers])
+    residual = np.linalg.norm(b @ R.T + t - a, axis=1)
+    info["inlier_fraction"] = float(np.mean(residual <= 3 * spacing))
+    before = np.median(np.linalg.norm(b - a, axis=1))
+    if info["inlier_fraction"] > 0.5 and np.median(residual) < before:
+        info["pose_refined"] = True
+        return y @ R.T + t, info
+    return y, info
+
+
 def empirical_logit_evidence(values, larger_is_better=True):
     """
     Convert a score vector into centered, parameter-free evidence values.

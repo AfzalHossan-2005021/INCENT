@@ -1,0 +1,2 @@
+method,donor,setting,parameters,full,n_source,n_target,device,mass,top1,foscttm,matches,status,warnings,seconds,torch_peak_mib,peak_mib,wall_seconds,case,memory_limit_mib,time_limit_s
+INCENT,12,3,"{'gamma': 0.25, 'numItermaxEmd': 1000000}",True,9979,8257,cuda,0.9999999734035185,0.33274840973897785,0.3315637846560126,4559,ok,[],37.6,15094.7,3957.0,40.07,emd_check,49152,3600

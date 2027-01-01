@@ -18,7 +18,7 @@ from scipy import sparse
 
 from . import tuning
 from .core import hierarchical_pairwise_align
-from .evaluation import foscttm
+from .evaluation import footprint_scores, foscttm
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -192,8 +192,12 @@ def _raftup(a, b, params, info, cache):
 def align(method, a, b, params, info, cache):
     """Run an adapter with only observable inputs. No donor IDs or scoring maps."""
     if method == "INCENT":
-        pi, footprint = hierarchical_pairwise_align(
+        output = hierarchical_pairwise_align(
             a, b, use_gpu=info.get("device") == "cuda", return_footprint=True, **params)
+        pi, footprint = (None, output) if params.get("footprint_only") else output
+        if "refine_footprint" in params:
+            cache["footprint"] = footprint
+            info.update({k: v for k, v in footprint.items() if k not in ("source", "target")})
         if footprint["empty"] or footprint["coarse_fallback"]:
             raise RuntimeError("Empty footprint or coarse fallback.")
         return pi
@@ -206,6 +210,26 @@ def align(method, a, b, params, info, cache):
     if method == "RAFT-UP":
         return _raftup(a, b, params, info, cache)
     raise ValueError(method)
+
+
+def _solver_status(row):
+    """Check live records and the serialized warnings in earlier reports."""
+    if row.get("converged") is False:
+        return "non_convergence"
+    if (row["method"] == "INCENT" and row["status"] == "ok"
+            and "numItermax reached before optimality" in str(row.get("warnings", ""))):
+        return "iteration_limit"
+    return row["status"]
+
+
+def _mask_scores(masks, truth):
+    """Measure both endpoints before ranking. A missed pair loses both directions."""
+    result = footprint_scores(masks, truth)
+    target = truth["source_to_target"]
+    i = np.flatnonzero(target >= 0)
+    kept = masks["source"][i] & masks["target"][target[i]]
+    result.update(matches=len(i), retained=int(kept.sum()), retention=float(kept.mean()))
+    return result
 
 
 def trial(method, donor, index, full, cache, *, device="cpu", params=None):
@@ -228,15 +252,21 @@ def trial(method, donor, index, full, cache, *, device="cpu", params=None):
         warnings.simplefilter("once")
         try:
             pi = align(method, a, b, params, result, cache)
-            mass = float(pi.sum())
-            if pi.shape != (a.n_obs, b.n_obs) or not np.isfinite(mass) or mass <= 0:
-                raise ValueError("Invalid plan shape or total mass.")
-            result["mass"] = mass
+            if not params.get("footprint_only"):
+                mass = float(pi.sum())
+                if pi.shape != (a.n_obs, b.n_obs) or not np.isfinite(mass) or mass <= 0:
+                    raise ValueError("Invalid plan shape or total mass.")
+                result["mass"] = mass
             if params.get("cost") != "glmpca":
                 truth = tuning.tuning_pair(donor, truth=True, full=full)
-                scores = foscttm(pi, truth, chunk_size=128)
-                result.update(top1=scores["top1"], foscttm=scores["foscttm"],
-                              matches=scores["n_matched"])
+                if "refine_footprint" in params:
+                    result.update(_mask_scores(cache.pop("footprint"), truth))
+                if pi is not None:
+                    scores = foscttm(pi, truth, chunk_size=128)
+                    result.update(top1=scores["top1"], foscttm=scores["foscttm"],
+                                  matches=scores["n_matched"])
+                    if result["top1"] > result.get("retention", 1) + 1e-12:
+                        raise ValueError("Top-1 exceeds the footprint ceiling.")
             result["status"] = "ok"
         except Exception as exc:
             import traceback
@@ -244,6 +274,7 @@ def trial(method, donor, index, full, cache, *, device="cpu", params=None):
             result.update(status="error", error=f"{type(exc).__name__}: {exc}")
         result["warnings"] = sorted({str(w.message) for w in caught if not
                                      issubclass(w.category, (DeprecationWarning, FutureWarning, ResourceWarning))})
+    result["status"] = _solver_status(result)
     result["seconds"] = round(time.perf_counter() - start, 2)
     if device == "cuda":
         result["torch_peak_mib"] = round(torch.cuda.max_memory_allocated() / 2**20, 1)
@@ -263,7 +294,8 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
         # Run the expensive overlap estimator last, after all fixed masses.
         indices = [1, 2, 3, 0] if method == "PASTE2" else range(len(SETTINGS[method]))
     pending = list(indices)
-    if donor not in tuning.TUNING_CROPS or (full and donor != tuning.PILOT_DONOR):
+    registration = method == "INCENT" and case in ("original", "corrected")
+    if donor not in tuning.TUNING_CROPS or (full and donor != tuning.PILOT_DONOR and not registration):
         raise ValueError("Use a tuning donor and reserve the full pilot for donor 12.")
     if not pending or len(set(pending)) != len(pending) or any(
             i not in range(len(SETTINGS[method])) for i in pending):
@@ -272,7 +304,7 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
         raise ValueError("Workstation trials must run separately from the CPU tuning grid.")
     out_dir = LOCAL / "workstation" if case else LOCAL
     out_dir.mkdir(parents=True, exist_ok=True)
-    threads = "4" if case else "2"
+    threads = "4" if case and not (registration and device == "cpu") else "2"
     seconds = WORKSTATION_SECONDS if case else TIME_LIMIT
     memory = WORKSTATION_MIB if case else MEMORY_MIB
     env = dict(os.environ, NUMBA_CACHE_DIR=str(LOCAL / "numba"), NUMBA_NUM_THREADS=threads,
@@ -350,8 +382,7 @@ def _read(method, donor, index, full=False):
                     parameters=SETTINGS[method][index])
     if any(row[key] != value for key, value in expected.items()):
         raise ValueError(f"Stale trial in {path}")
-    if row.get("converged") is False:
-        row["status"] = "non_convergence"
+    row["status"] = _solver_status(row)
     if row["status"] == "ok":
         if not all(0 <= row[key] <= 1 for key in ("top1", "foscttm")) or row["matches"] <= 0:
             raise ValueError(f"Invalid scores in {path}")
@@ -477,6 +508,115 @@ def _check_workstation(cpu):
     print("All five methods and three tuning crops are available.")
 
 
+def donor11_masks():
+    """Supplementary size mismatch check, outside both tuning and the 26 pairs."""
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from .synthesize import embed_pair, load_counts, log_normalize
+
+    rows = []
+    fig, axes = plt.subplots(1, 3, figsize=(11, 4.3))
+    colors = ["#cdd4dc", "#d87b16", "#8050aa", "#05766e"]
+    for ax, (source, target) in zip(axes, ((0, 1), (2, 1), (0, 2))):
+        a, b = (load_counts(f"adata24wk_donor_id_11_slice_{i}") for i in (source, target))
+        for section in (a, b):
+            section.X = log_normalize(section.X)
+        embed_pair(a, b)
+        targets = []
+        # POT's balanced alpha is a convex weight. 0.5 keeps equal feature
+        # and structure coefficients, like a linear multiplier of 1 in FUGW.
+        for balanced, alpha in ((False, 1.0), (True, 0.5)):
+            row = dict(source=source, target=target, n_source=a.n_obs, n_target=b.n_obs,
+                       balanced=balanced, alpha_cluster=alpha)
+            with warnings.catch_warnings(record=True) as caught:
+                try:
+                    masks = hierarchical_pairwise_align(
+                        a, b, use_gpu=False, balanced=balanced, alpha_cluster=alpha,
+                        refine_footprint=True, footprint_only=True)
+                    row.update(status="empty" if masks["empty"] else "ok",
+                               pose_refined=masks["pose_refined"], anchors=masks["anchors"],
+                               inlier_fraction=masks["inlier_fraction"],
+                               source_fraction=masks["source"].mean(), target_fraction=masks["target"].mean())
+                    if not masks["empty"]:
+                        targets.append(masks["target"])
+                except Exception as exc:
+                    row.update(status="error", error=str(exc))
+                row["warnings"] = sorted({str(w.message) for w in caught})
+            rows.append(row)
+            print(source, target, balanced, row["status"], row.get("source_fraction"),
+                  row.get("target_fraction"), flush=True)
+        ax.set_axis_off()
+        ax.set_aspect("equal")
+        title = f"Slice {source} → {target}"
+        if len(targets) == 2:
+            u, v = targets
+            iou = (u & v).sum() / (u | v).sum()
+            for row in rows[-2:]:
+                row["target_mask_iou_between_solvers"] = iou
+            ax.scatter(*b.obsm["spatial"].T, c=np.take(colors, u + 2 * v), s=2, linewidths=0)
+            title += f"   ·   IoU {iou:.2f}"
+        ax.set_title(title, fontsize=11)
+    labels = ["Neither", "Unbalanced only", "Balanced only", "Both"]
+    handles = [Line2D([], [], marker="o", linestyle="", color=c, label=l) for c, l in zip(colors, labels)]
+    fig.suptitle("Donor 11    /    Target cells selected before refinement", fontweight="bold")
+    fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False)
+    fig.tight_layout(rect=(0, 0.09, 1, 0.98))
+    fig.savefig(RESULTS.with_name("donor11_footprints.png"), dpi=180)
+    plt.close(fig)
+    pd.DataFrame(rows).to_csv(RESULTS.with_name("donor11_footprints.csv"), index=False, lineterminator="\n")
+
+
+def registration():
+    """Paired INCENT diagnostics. Never enter the frozen grid or workstation table."""
+    import torch
+
+    parser = argparse.ArgumentParser(prog="python -m src.pilot registration")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reduced", action="store_true", help="Run both versions on 1,000 cells per side on CPU.")
+    mode.add_argument("--masks", action="store_true", help="Check full CPU footprints without fine alignment.")
+    mode.add_argument("--cpu", action="store_true", help="Use CPU for full end-to-end comparisons.")
+    args = parser.parse_args(sys.argv[2:])
+    device = "cpu" if args.reduced or args.masks or args.cpu else "cuda"
+    if device == "cuda" and not torch.cuda.is_available():
+        parser.error("Full validation requires CUDA. Use --reduced or --masks for local checks.")
+    stage = "reduced" if args.reduced else "masks" if args.masks else device
+    path = RESULTS.with_name(f"registration_{stage}.csv")
+    rows = []
+    for donor in tuning.TUNING_CROPS:
+        sizes = tuning.crop_sizes(donor, full=not args.reduced)
+        for case in ("original", "corrected"):
+            params = dict(gamma=0.25, numItermaxEmd=1_000_000,
+                          refine_footprint=case == "corrected", footprint_only=args.masks)
+            print("Running", stage, donor, case, flush=True)
+            row, = run("INCENT", donor, [3], full=not args.reduced, case=case, device=device, params=params)
+            if row["status"] == "ok" and any(row[k] != v for k, v in sizes.items()):
+                raise ValueError("Unexpected tuning crop sizes.")
+            row.update(parameters=json.dumps(params, sort_keys=True), torch_version=str(torch.__version__),
+                       hardware=torch.cuda.get_device_name() if device == "cuda" else platform.processor())
+            rows.append(row)
+            tmp = path.with_suffix(".tmp")
+            pd.DataFrame(rows).to_csv(tmp, index=False, lineterminator="\n")
+            tmp.replace(path)
+            print(row["status"], "retention", row.get("retention"), "top-1", row.get("top1"),
+                  row.get("error", ""), flush=True)
+    print("Registration report:", path)
+    if any(row["status"] != "ok" for row in rows):
+        raise SystemExit("Some trials failed or hit an iteration limit. Inspect the report before comparing.")
+    if not args.masks:
+        checks = []
+        for old, new in zip(rows[::2], rows[1::2]):
+            improved = (new["top1"] > old["top1"] and new["foscttm"] <= old["foscttm"]
+                        and new["retention"] >= old["retention"]
+                        and all(new[k] >= old[k] for k in ("source_overlap_iou", "target_overlap_iou")))
+            checks.append(improved)
+            print(f"Donor {old['donor']} top-1 change {100 * (new['top1'] - old['top1']):+.2f} pp",
+                  "passed" if improved else "review")
+        if all(checks):
+            print("All three tuning comparisons passed. Keep the corrected variant separate for testing.")
+        else:
+            print("Mixed tuning results. Keep the original method and review the affected pairs.")
+
+
 def workstation():
     """Repeat the five full pilots and optional diagnostics without rewriting CPU results."""
     import torch
@@ -502,6 +642,7 @@ def workstation():
         prior = [r for r in rows if (r["case"], r["method"], r["donor"]) == (case, method, donor)]
         if prior:
             row = prior[-1]
+            row = dict(row, status=_solver_status(row))
             if json.loads(row["parameters"]) != params or row["setting"] != index:
                 raise ValueError(f"Stale workstation record for {case} {method} {donor}.")
         if args.stage == "verify":
@@ -510,7 +651,8 @@ def workstation():
             if row["status"] == "ok" and case != "glmpca":
                 if not all(0 <= float(row[k]) <= 1 for k in ("top1", "foscttm")):
                     raise ValueError(f"Invalid scores for {method}.")
-            print(case, method, donor, row["device"], row["status"], row.get("top1", ""))
+            score = row.get("top1", "") if row["status"] == "ok" else ""
+            print(case, method, donor, row["device"], row["status"], score)
             continue
         if prior and (not args.retry_failed or row["status"] == "ok"):
             print("Already recorded:", case, method, donor, row["status"])
@@ -518,8 +660,7 @@ def workstation():
         device = "cuda" if not args.cpu and method in CUDA_METHODS else "cpu"
         print("Running", case, method, "donor", donor, "on", device, flush=True)
         row, = run(method, donor, [index], full=case == "full", case=case, device=device, params=params)
-        if row.get("converged") is False:
-            row["status"] = "non_convergence"
+        row["status"] = _solver_status(row)
         row.update(tuning.crop_sizes(donor, full=case == "full"))
         row.update(attempt=len(prior) + 1, parameters=json.dumps(params, sort_keys=True),
                    torch_version=str(torch.__version__), python=platform.python_version(),
@@ -538,6 +679,12 @@ def workstation():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["donor11"]:
+        donor11_masks()
+        raise SystemExit(0)
+    if sys.argv[1:2] == ["registration"]:
+        registration()
+        raise SystemExit(0)
     if sys.argv[1:2] == ["workstation"]:
         workstation()
         raise SystemExit(0)

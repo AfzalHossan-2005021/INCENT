@@ -16,6 +16,7 @@ from .hierarchical import (
     compute_pairwise_mutual_information_contribution,
     extract_continuous_macro_section,
     fit_weighted_rigid_transform,
+    refine_footprint_pose,
     run_coarse_fugw,
 )
 from .utils import (
@@ -321,6 +322,8 @@ def hierarchical_pairwise_align(
     visualize_clusters: bool = False,
     verbose: bool = False,
     return_footprint: bool = False,
+    refine_footprint: bool = False,
+    footprint_only: bool = False,
     **kwargs
 ):
     """
@@ -383,9 +386,18 @@ def hierarchical_pairwise_align(
         return_footprint: Return (pi, footprint) for scoring. The source and
             target masks are in input order before empty-mask replacement.
             They are None if detection was skipped or rasterization failed.
+        refine_footprint: Test a rigid correction from reciprocal neighbors in
+            a shared embedding (use_rep) before rasterization. This changes
+            only the coordinates used to estimate the overlap.
+        footprint_only: Return the footprint dictionary without solving fine
+            FGW. For diagnostics only. Errors propagate without a coarse plan.
 
     Returns the cell-level alignment pi by default.
     """
+    if skip_shared_region_detection and (footprint_only or refine_footprint):
+        raise ValueError("Footprint diagnostics require shared-region detection.")
+    if refine_footprint and (use_rep not in sliceA.obsm or use_rep not in sliceB.obsm):
+        raise ValueError("Footprint correction requires a shared embedding in obsm.")
     footprint = dict(source=None, target=None, empty=None, coarse_fallback=False,
                      skipped=skip_shared_region_detection)
 
@@ -596,6 +608,12 @@ def hierarchical_pairwise_align(
         s_A = estimate_characteristic_spacing(sliceA, spatial_key=spatial_key)
         s_B = estimate_characteristic_spacing(sliceB, spatial_key=spatial_key)
         grid_size = max(s_A, s_B)
+        if refine_footprint:
+            coords_B_aligned, pose_info = refine_footprint_pose(
+                coords_A_aligned, coords_B_aligned,
+                sliceA.obsm[use_rep], sliceB.obsm[use_rep], grid_size,
+            )
+            footprint.update(pose_info)
         
         # Compute common coordinate boundaries
         min_coords = np.minimum(coords_A_aligned.min(axis=0), coords_B_aligned.min(axis=0))
@@ -636,6 +654,8 @@ def hierarchical_pairwise_align(
         # Preserve the detector output even when refinement needs a full side.
         footprint.update(source=overlap_mask_A, target=overlap_mask_B,
                          empty=not (overlap_mask_A.any() and overlap_mask_B.any()))
+        if footprint_only:
+            return footprint
         
         # 3. Supplying ONLY the shadow slices to the final OT pipeline
         # Within the shadow, apply decaying weights from the previously matched biological core
@@ -715,6 +735,8 @@ def hierarchical_pairwise_align(
         return (pi_full_final, footprint) if return_footprint else pi_full_final
         
     except Exception as e:
+        if footprint_only:
+            raise
         import traceback
         import warnings
         warnings.warn(

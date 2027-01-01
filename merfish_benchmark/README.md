@@ -108,7 +108,7 @@ The [trial table](tuning_results.csv) includes 54 reduced trials. Of these, 42 p
 
 In the table of individual trials, `selected` identifies the frozen setting, including on a failed full pilot. `status` identifies whether the run passed. Blank recovery scores indicate failed or interrupted runs. The five methods can be compared together on reduced samples under these limits.
 
-The [PASTE2 checks](../scripts/run-paste2.ipynb) covered all nine fixed masses across the three donors. The overlap estimator timed out on donors 1 and 12 and estimated 1.0 for donor 3. The ten completed runs returned the requested mass with 145 inner EMD solves and zero retries. The previous million-iteration failure did not recur at this size. The full pilot exceeded the memory limit, so large-scale convergence remains unresolved.
+The [PASTE2 checks](../scripts/run-paste2.ipynb) covered all nine fixed masses across the three donors. The overlap estimator timed out on donors 1 and 12 and estimated 1.0 for donor 3. The ten completed runs returned the requested mass with 145 inner EMD solves and zero retries. The full pilot exceeded the original memory limit. See the [workstation results](#workstation-findings) for the larger run.
 
 Both image-only STalign settings averaged 0.10% top-1. The expression-assisted setting improved recovery on the reduced crops. On full donor 12 the initial rigid transform put only 1 of 4,559 source cells closest to its true target. The final plan recovered none at top 1. A perfect plan in the same row order recovered all 4,559. Count this as a completed run with poor recovery.
 
@@ -163,6 +163,107 @@ The five full pilots reuse donor 12 and the original choices. CUDA is enabled fo
 The four reduced diagnostics retry overlap estimation on donors 1 and 12, GLM-PCA on donor 1 and 3,500 training epochs on donor 1. GLM-PCA checks feasibility only because the simulated target is log-normalized. These runs cannot change the frozen settings.
 
 Each attempt is saved to `merfish_benchmark/workstation_results.csv`. Verification checks for all nine cases and prints their status, including failures. Local logs stay in `data/phase4/workstation/`. To resume, reactivate the environment and repeat the interrupted command. To retry failed GPU runs on CPU, append `--cpu --retry-failed` to the relevant stage. The original results remain in `tuning_results.csv`.
+
+### Workstation findings
+
+The [nine workstation records](workstation_results.csv) cover one full tuning pair and four reduced diagnostics. All five methods returned plans for donor 12 (9,979 × 8,257 cells, 4,559 known matches). These measurements do not establish performance on held-out donors.
+
+| Full donor 12 | Top-1 | cFOSCTTM | Wall time | Solver check |
+| --- | ---: | ---: | ---: | --- |
+| INCENT | 32.93% | 0.33156 | 27.65 s | Provisional, inner iteration warning |
+| PASTE2 | 93.91% | 0.02051 | 655.40 s | Mass 0.75, ten EMD calls, no retries |
+| moscot | 90.52% | 0.00010 | 492.48 s | Converged |
+| STalign | 0.00% | 0.50049 | 10.62 s | Completed with no top-1 hits |
+| RAFT-UP | 1.04% | 0.40157 | 733.98 s | Recovery met the 10⁻⁶ tolerance |
+
+The original INCENT record says `ok` but contains POT's iteration-limit warning. Verification flags it as `iteration_limit` and leaves the original CSV intact. The [separate CUDA check](incent_emd_check.csv) raised the inner `numItermaxEmd` limit from 100,000 to 1,000,000 with γ = 0.25. It reported no warnings. Top-1 rose from 32.93% to 33.27% (31 extra hits across 9,118 directional queries). cFOSCTTM was 0.33156 in both runs to five decimals. Wall time rose from 27.65 s to 40.07 s. Increasing this limit alone had little effect on recovery.
+
+On the reduced crops PASTE2 estimated 1.00 and 0.60 for donors 1 and 12, whose known matched fractions were 0.25 and 0.50. Its GLM-PCA feasibility check completed. The 3,500-epoch RAFT-UP diagnostic missed the recovery tolerance with final error 1.56 × 10⁻⁶. The frozen choices are unchanged.
+
+### Check footprint retention on CUDA
+
+INCENT refines only cells inside its predicted overlap. If either cell of a true pair is excluded, its transport entry must be zero and neither direction can earn a top-1 hit. The fraction of true pairs with both cells retained therefore bounds top-1 for that run.
+
+On full donor 12, the CUDA console check below retained 1,538 of 4,559 true pairs (33.74%). Top-1 was 33.27%, matching the [EMD check](incent_emd_check.csv). Neither workstation CSV stores the masks.
+
+Top-1 counts both directions. INCENT recovered 3,034 of the 3,076 directions still possible after masking (98.63%). The masks excluded 3,021 pairs, so perfect ranking with those masks could improve overall top-1 by only 0.46 percentage points.
+
+Local CPU checks with NumPy and PyTorch both retained 425 of 500 pairs (85.00%) on the reduced crop and 1,478 of 4,559 (32.42%) on the full crop. To isolate the effect of initial alignment on the full CPU crop, we fitted a [rigid transform](../src/hierarchical.py) from the aligned target to the source using all 4,559 known pairs. With that correction, the [same footprint detector](../src/core.py) retained 4,384 pairs (96.16%). This control used ground truth and measured retention only. It points to initial alignment as a likely source of exclusions on this tuning pair. All frozen settings are unchanged.
+
+Run this from the repository root in the activated Ubuntu environment to measure both quantities together. This uses the tuning pair only and leaves the reports unchanged.
+
+```bash
+PYTHONHASHSEED=42 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 OMP_NUM_THREADS=4 python - <<'PY'
+import random
+import numpy as np
+import torch
+from src import tuning, hierarchical_pairwise_align, foscttm
+
+if not torch.cuda.is_available():
+    raise RuntimeError("Use the CUDA workstation for this check.")
+random.seed(42)
+np.random.seed(42)
+torch.manual_seed(42)
+a, b = tuning.tuning_pair(12, full=True)
+plan, masks = hierarchical_pairwise_align(
+    a, b, gamma=0.25, numItermaxEmd=1_000_000, use_gpu=True, return_footprint=True
+)
+if masks["empty"] or masks["skipped"] or masks["coarse_fallback"]:
+    raise RuntimeError("No valid restricted refinement.")
+truth = tuning.tuning_pair(12, full=True, truth=True)
+target = truth["source_to_target"]
+i = np.flatnonzero(target >= 0)
+kept = masks["source"][i] & masks["target"][target[i]]
+score = foscttm(plan, truth, chunk_size=128)["top1"]
+print("Retained pairs", kept.sum(), "of", len(i))
+print("Maximum possible top-1", kept.mean(), "observed top-1", score)
+if kept.any():
+    print("Top-1 among retained pairs (both directions averaged)", score / kept.mean())
+PY
+```
+
+### Test the initial alignment
+
+The frozen method can place a crop over the wrong tissue before selecting cells. In exploratory full CPU checks, fitting the selected cluster centers directly retained 0 of 2,892 pairs on donor 1. Lowering `reg_m` to 0.1 produced nonfinite coarse plans on all three donors. A single least-squares fit on reciprocal PC neighbors also chose the wrong reflection on donor 1.
+
+The [optional correction](../src/hierarchical.py) uses only the 50 joint PCs of the 299 fitting genes. It finds reciprocal Euclidean nearest neighbors and discards ties. With at least 10 anchors it samples 64 triples (seed 42), skips collinear configurations and chooses the rigid fit with the smallest median residual. Reflections are allowed. It refits using anchors within three grid spacings. A strict majority must then lie within three spacings and the median residual must improve. Otherwise the original alignment is kept.
+
+Set `refine_footprint=True` in [hierarchical_pairwise_align](../src/core.py) to try the correction before rasterization. The grid, dilation, warm-start rule, marginals and fine solver settings are unchanged. Each arm uses `gamma=0.25` and `numItermaxEmd=1_000_000`. The default remains off.
+
+| Tuning donor | Nominal overlap | Full CPU retained, original | Full CPU retained, corrected | Reduced top-1, original | Reduced top-1, corrected |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 25% | 11 / 2,892 (0.38%) | 2,762 / 2,892 (95.50%) | 57.00% | 98.60% |
+| 12 | 50% | 1,478 / 4,559 (32.42%) | 4,358 / 4,559 (95.59%) | 84.70% | 98.30% |
+| 3 | 75% | 7,592 / 8,473 (89.60%) | 8,179 / 8,473 (96.53%) | 85.93% | 99.80% |
+
+The full CPU check stopped at the masks. Both source and target overlap IoU improved on each crop. Shuffling the target coordinates relative to the PCs with NumPy seed 42 rejected the correction on all three full crops. The [reduced runs](registration_reduced.csv) include final ranking on 1,000 cells per side. Both donor 3 runs warned about an ambiguous macro-overlap seed. Simulations share expression profiles across perturbed copies of cells. Distinct real sections may have much weaker reciprocal matches.
+
+For the next check, use the existing Ubuntu environment and Phase 4 inputs. Run from the repository root after pulling the changes.
+
+```bash
+source .venv/bin/activate
+python -m src.pilot registration
+```
+
+The command compares both arms on all three full tuning crops and writes `merfish_benchmark/registration_cuda.csv`. Keep all six rows, including failures. The proposed decision rule requires higher top-1 on each donor, with no increase in cFOSCTTM or decrease in retention or either side's overlap IoU. Check warnings and resource use. If these checks pass, compare the correction as a separate variant against the frozen original on the nine focused simulations. If a pair fails or regresses, investigate that pair before expanding. Do not select settings on the test donors.
+
+For local reproduction, append `--masks` for full CPU masks only or `--reduced` for the paired CPU study. The optional `--cpu` runs full refinement on a high-memory CPU and writes a separate report. Keep devices separate.
+
+### Donor 11 hemisphere imbalance
+
+Donor 11 provides two single-hemisphere sections (0 and 2) and one bilateral section (1), as identified by the investigator. We kept all 7,545, 14,195 and 7,215 cells in slices 0, 1 and 2 respectively. The [CPU check](donor11_footprints.csv) compares the two single-to-bilateral pairs with a single-to-single reference. These are supplementary comparisons on a previously explored donor, outside tuning and the 26 listed pairs.
+
+| Slices | Unbalanced source / target selected | Balanced source / target selected | Target mask IoU between solvers |
+| --- | ---: | ---: | ---: |
+| 0 → 1 | 94.27% / 49.68% | 93.85% / 48.69% | 0.758 |
+| 2 → 1 | 95.65% / 48.08% | 94.71% / 47.26% | 0.435 |
+| 0 → 2 | 89.77% / 92.50% | 90.67% / 92.29% | 0.929 |
+
+![Target masks for each donor 11 pair, showing where balanced and unbalanced coarse alignment agree and disagree](donor11_footprints.png)
+
+Both solvers select about half the bilateral target, yet disagree on many cells for 2 → 1. IoU measures agreement between solvers. Correct hemisphere selection remains unknown without independent anatomical landmarks. The proposed PC correction stayed off in all six runs because fewer than 1% of reciprocal matches agreed spatially. No fine alignment or held-out transfer was scored here.
+
+Run `python -m src.pilot donor11` with the original three sections available locally. The check uses the same fitting genes and footprint detector. Unbalanced FUGW uses `reg_m=1` and `alpha_cluster=1`. Balanced FGW uses `alpha_cluster=0.5` to give equal nominal feature and structure weights under POT's convex weighting convention. The solvers also differ in formulation, so the comparison cannot isolate the marginal penalty alone.
 
 ## Reproduce
 
