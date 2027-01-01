@@ -314,19 +314,20 @@ def expression_transfer_corr(pi, expr_source, expr_target, *, max_genes: int = 2
     return _transfer_corr(predicted, _dense(expr_target), mapped, max_genes)
 
 
-def score_heldout_pair(pair_id, plans):
+def score_heldout_pair(pair_id, plans, *, subset=False):
     """Score completed alignments on the same pair without refitting.
 
     plans maps a method name to (plan, source_obs_names, target_obs_names)
     in the exact row and column order used for alignment. Supply all successful
-    methods together. Returns one record per method and support ('mapped'
+    methods together. Use the same subset flag as load_pair.
+    Returns one record per method and support ('mapped'
     or 'common'). Coverage refers to the recipient cells in each direction.
     """
     from .synthesize import load_heldout_pair
 
     if not plans:
         raise ValueError("Provide at least one completed alignment.")
-    a, b = load_heldout_pair(pair_id)
+    a, b = load_heldout_pair(pair_id, subset=subset)
     if not a.var_names.equals(b.var_names):
         raise ValueError("Held-out gene order differs between sections.")
     x, y = _dense(a.X), _dense(b.X)

@@ -6,6 +6,9 @@ Ground-truth-anchored selection of the alignment weights
 
 Three entry points:
 
+* :func:`prepare_tuning_crops` builds the Phase 4 benchmark inputs for
+  :mod:`src.pilot`. The shared grid uses mean bidirectional top-1 on tuning donors.
+
 * :func:`select_alignment_weights` -- the **development-time** selector, scored by
   **1 − FOSCTTM** (fully non-circular: FOSCTTM has no overlap with INCENT's objective
   components). All five weights are swept with the full (GPU-accelerated) alignment
@@ -32,11 +35,73 @@ from queue import Queue
 from typing import Callable, Optional
 
 import numpy as np
+import h5py
+import pandas as pd
 
 from .core import hierarchical_pairwise_align
 from .perturb import simulate_adjacent_slice
 from .evaluation import evaluate_alignment
 from .utils import compute_joint_pca
+from . import synthesize as benchmark
+
+
+# Phase 4 uses only these development sections. The legacy sweeps below are
+# retained for the original notebooks and are not used to choose these settings.
+TUNING_CROPS = {1: (0, 0.25), 12: (1, 0.50), 3: (0, 0.75)}
+PILOT_DONOR = 12
+TUNING_SEED = benchmark.SUBSET_SEED
+TUNING_SIZE = benchmark.SUBSET_SIZE
+TUNING_DATA = benchmark.SIMULATION_DATA.with_name("tuning.h5")
+
+
+def prepare_tuning_crops():
+    """Build one standard crop per tuning donor in a separate local HDF5 file."""
+    inventory = pd.read_csv(benchmark.SECTION_INVENTORY)
+    sections = inventory[inventory.split == "tuning"]
+    if set(sections.donor_id) != set(TUNING_CROPS):
+        raise ValueError("Check the tuning split before generating crops.")
+    TUNING_DATA.parent.mkdir(exist_ok=True, parents=True)
+    tmp = TUNING_DATA.with_suffix(".tmp")
+    with h5py.File(tmp, "w") as file:
+        for donor, (slice_id, overlap) in TUNING_CROPS.items():
+            selected = sections[(sections.donor_id == donor) & (sections.slice_id == slice_id)]
+            section, = selected.itertuples()
+            parent = benchmark.load_counts(section.section, split="fit")
+            if parent.n_vars != 299:
+                raise ValueError("The fitting panel must contain 299 genes.")
+            if "genes" not in file:
+                file["genes"] = parent.var_names.to_numpy(dtype="S")
+            elif not np.array_equal(parent.var_names, file["genes"].asstr()[:]):
+                raise ValueError("Inconsistent fitting genes across tuning donors.")
+            rows = benchmark.build_simulation_block(file, parent, section, TUNING_SEED)
+            record = next(r for r in rows if r["condition"] == "standard" and r["nominal_overlap"] == overlap)
+            group = file[record["pair_id"]]
+            group.attrs.update(record)
+            file[str(donor)] = group
+            print(f"Donor {donor}: {record['n_source']} x {record['n_target']} cells", flush=True)
+    tmp.replace(TUNING_DATA)
+
+
+def tuning_pair(donor, *, full=False, truth=False):
+    """Return anonymous inputs or, separately, the corresponding scoring maps."""
+    if donor not in TUNING_CROPS:
+        raise ValueError("Only tuning donors are allowed.")
+    loader = benchmark.load_simulation_truth if truth else benchmark.load_simulation
+    return loader(str(donor), data_path=TUNING_DATA, subset=not full)
+
+
+def crop_sizes(donor, *, full=False):
+    """Verify the stored crop and report input sizes even if a solver was stopped."""
+    with h5py.File(TUNING_DATA, "r") as file:
+        group = file[str(donor)]
+        meta = group.attrs
+        if (meta["donor_id"] != donor or meta["seed"] != TUNING_SEED
+                or meta["nominal_overlap"] != TUNING_CROPS[donor][1]):
+            raise ValueError("The tuning crops have changed. Rebuild them before running.")
+        if full:
+            return dict(n_source=meta["n_source"], n_target=meta["n_target"], matches=meta["n_shared"])
+        return dict(n_source=TUNING_SIZE, n_target=TUNING_SIZE,
+                    matches=round(TUNING_SIZE * meta["actual_overlap"]))
 
 
 DEFAULT_INIT = {"alpha": 0.5, "beta": 0.5, "gamma": 0.25, "alpha_cluster": 0.5, "delta": 0.75}

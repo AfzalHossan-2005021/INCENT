@@ -782,6 +782,8 @@ ALIGNMENT_PAIRS = BENCHMARK_DIR / "alignment_pairs_and_controls.csv"
 GENE_SPLIT = BENCHMARK_DIR / "alignment_and_heldout_genes.csv"
 SIMULATION_PAIRS = BENCHMARK_DIR / "simulation_pairs.csv"
 SIMULATION_DATA = ROOT / "data" / "merfish_benchmark" / "simulations.h5"
+SUBSET_SIZE = 1000
+SUBSET_SEED = 42
 
 
 def read_section(path):
@@ -810,14 +812,27 @@ def load_counts(section, split="fit"):
     return result
 
 
-def _pair_counts(pair_id, split):
+def _pair_counts(pair_id, split, subset=False):
     pair = pd.read_csv(ALIGNMENT_PAIRS, index_col="pair_id").loc[pair_id]
-    return load_counts(pair.section_a, split), load_counts(pair.section_b, split)
+    names = (pair.section_a, pair.section_b)
+    if not subset:
+        return tuple(load_counts(name, split) for name in names)
+
+    # A reused section must have the same cells on either side of every pair.
+    sections = pd.read_csv(SECTION_INVENTORY, index_col="section")
+    samples = []
+    for name in names:
+        section = sections.loc[name]
+        rng = np.random.default_rng([SUBSET_SEED, int(section.donor_id), int(section.slice_id)])
+        data = load_counts(name, split)
+        rows = np.sort(rng.choice(data.n_obs, SUBSET_SIZE, replace=False))
+        samples.append(data[rows].copy())
+    return tuple(samples)
 
 
-def load_heldout_pair(pair_id):
+def load_heldout_pair(pair_id, *, subset=False):
     """Return raw evaluation counts in the same cell order as load_pair."""
-    return _pair_counts(pair_id, "heldout")
+    return _pair_counts(pair_id, "heldout", subset)
 
 
 def log_normalize(counts):
@@ -837,9 +852,9 @@ def embed_pair(source, target):
     return source, target
 
 
-def load_pair(pair_id):
+def load_pair(pair_id, *, subset=False):
     """Return fit-only AnnData copies with log-normalized X and a joint 50-PC embedding."""
-    slices = _pair_counts(pair_id, "fit")
+    slices = _pair_counts(pair_id, "fit", subset)
     for a in slices:
         a.layers["counts"] = a.X.copy()
         a.X = log_normalize(a.X)
@@ -954,44 +969,74 @@ def build_simulation_block(file, parent, section, seed):
             )
 
 
-def load_simulation(pair_id):
+def simulation_rows(pair, size=SUBSET_SIZE, seed=SUBSET_SEED):
+    """Sample complete pairs and unilateral cells to preserve the overall matched fraction."""
+    source = pair["source_ids"][:]
+    target = pair["target/target_ids"][:]
+    donor = pair.attrs.get("donor_id")
+    if donor is None:
+        donor = pd.read_csv(SIMULATION_PAIRS, index_col="pair_id").at[pair.name[1:], "donor_id"]
+    rng = np.random.default_rng([seed, int(donor)])
+    partner = pd.Index(source).get_indexer(target)
+    shared = np.flatnonzero(partner >= 0)
+    k = round(size * 2 * len(shared) / (len(source) + len(target)))
+    chosen = rng.choice(shared, k, replace=False)
+    lone_a = np.flatnonzero(~np.isin(source, target))
+    lone_b = np.flatnonzero(partner < 0)
+    a = np.r_[partner[chosen], rng.choice(lone_a, size - k, replace=False)]
+    b = np.r_[chosen, rng.choice(lone_b, size - k, replace=False)]
+    return rng.permutation(a), rng.permutation(b)
+
+
+def load_simulation(pair_id, *, data_path=SIMULATION_DATA, subset=False):
     """Return shuffled, anonymous AnnData inputs for alignment. Only observed fields are exposed."""
-    with h5py.File(SIMULATION_DATA, "r") as file:
+    with h5py.File(data_path, "r") as file:
         pair = file[pair_id]
         target = pair["target"]
         parent = load_counts(target.attrs["section"])
         if not np.array_equal(parent.var_names, file["genes"].asstr()[:]):
             raise ValueError("The fitting genes have changed. Regenerate the simulations.")
-        source = parent[pair["source_ids"].asstr()[:]].copy()
+        a, b = simulation_rows(pair) if subset else (slice(None), slice(None))
+        source = parent[pair["source_ids"].asstr()[:][a]].copy()
         source.obs_names = [f"a{i}" for i in range(source.n_obs)]
         source.X = log_normalize(source.X)
-        labels = target["labels"].asstr()[:]
+        labels = target["labels"].asstr()[:][b]
         obs = pd.DataFrame({"cell_type_annot": labels}, index=[f"b{i}" for i in range(len(labels))])
-        observed = ad.AnnData(X=target["expression"][:], obs=obs, var=source.var.copy(),
-                              obsm={"spatial": pair["target_spatial"][:]})
+        observed = ad.AnnData(X=target["expression"][:][b], obs=obs, var=source.var.copy(),
+                              obsm={"spatial": pair["target_spatial"][:][b]})
     return embed_pair(source, observed)
 
 
-def load_simulation_truth(pair_id):
+def load_simulation_truth(pair_id, *, data_path=SIMULATION_DATA, subset=False):
     """Return surviving matches and geometric crop membership in input order.
 
     Empty target IDs are births. Exclude them from geometric scoring only.
     A missing partner (-1) can still lie inside the other crop's window.
     """
-    with h5py.File(SIMULATION_DATA, "r") as file:
+    with h5py.File(data_path, "r") as file:
         pair = file[pair_id]
         source = pair["source_ids"].asstr()[:]
         target = pair["target/target_ids"].asstr()[:]
-        source_overlap = pair["source_overlap"][:]
-        target_overlap = pair["target_overlap"][:]
+        if subset:
+            a, b = simulation_rows(pair)
+            source, target = source[a], target[b]
+        else:
+            source_overlap = pair["source_overlap"][:]
+            target_overlap = pair["target_overlap"][:]
+        if "crop_angle_deg" in pair.attrs:
+            row = pd.Series(dict(pair.attrs))
+        else:
+            row = pd.read_csv(SIMULATION_PAIRS, index_col="pair_id", float_precision="round_trip").loc[pair_id]
 
     to_source = pd.Index(source).get_indexer(target)
     to_target = np.full(len(source), -1, dtype=int)
     matched = np.flatnonzero(to_source >= 0)
     to_target[to_source[matched]] = matched
+    if not subset and (not np.array_equal(source_overlap, to_target >= 0)
+                       or not np.array_equal(target_overlap, to_source >= 0)):
+        raise ValueError(f"Stored masks disagree with surviving partners for {pair_id}")
 
     # Recover the windows before dropout, thinning and target deformation.
-    row = pd.read_csv(SIMULATION_PAIRS, index_col="pair_id", float_precision="round_trip").loc[pair_id]
     parent = load_counts(row.section)
     u = _crop_axis(parent, np.radians(row.crop_angle_deg))
     in_source = (u >= row.source_start - 1e-10) & (u < row.source_start + 0.5 - 1e-10)
@@ -1004,8 +1049,8 @@ def load_simulation_truth(pair_id):
     target_geometry = np.zeros(len(target), dtype=bool)
     target_geometry[real] = in_source[b]
     return dict(source_ids=source, target_ids=target, source_to_target=to_target,
-                target_to_source=to_source, source_overlap=source_overlap,
-                target_overlap=target_overlap, source_geometry=in_target[a],
+                target_to_source=to_source, source_overlap=to_target >= 0,
+                target_overlap=to_source >= 0, source_geometry=in_target[a],
                 target_geometry=target_geometry)
 
 

@@ -1,0 +1,555 @@
+"""Phase 4. Isolate each solver and keep workstation reruns separate from tuning."""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import subprocess
+import sys
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import psutil
+from scipy import sparse
+
+from . import tuning
+from .core import hierarchical_pairwise_align
+from .evaluation import foscttm
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL = ROOT / "data" / "phase4"
+RESULTS = ROOT / "merfish_benchmark" / "tuning_results.csv"
+SETTINGS = {
+    "INCENT": [{}, {"alpha": 0.25}, {"beta": 0.25}, {"gamma": 0.25}],
+    "PASTE2": [{"s": "estimated"}, {"s": 0.25}, {"s": 0.50}, {"s": 0.75}],
+    "moscot": [{}, {"alpha": 0.25}, {"alpha": 0.75}, {"tau_a": 0.9, "tau_b": 0.9}],
+    "STalign": [{}, {"epV": 50}, {"init": "mutual_pc"}],
+    "RAFT-UP": [{"n_epoch": 100}, {"n_epoch": 100, "rho_s": 412},
+                {"n_epoch": 100, "stopthr": 1e-6}],
+}
+TIME_LIMIT = 240
+MEMORY_MIB = 2560
+WORKSTATION_RESULTS = RESULTS.with_name("workstation_results.csv")
+WORKSTATION_SECONDS = 3600
+WORKSTATION_MIB = 48 * 1024
+CUDA_METHODS = {"INCENT", "STalign", "RAFT-UP"}
+
+
+def _paste2(a, b, params, info, cache):
+    """Use the shared PC cost and check every EMD solve, including overlap estimation."""
+    import ot
+    from paste2 import PASTE2, model_selection
+    from scipy.spatial.distance import cdist
+    from unittest.mock import patch
+
+    for section in (a, b):
+        section.X = section.X.astype(np.float64)
+        section.obsm["spatial"] = section.obsm["spatial"].astype(np.float64)
+    if params.get("cost") == "glmpca":
+        # Timing and numerical checks only. The simulated target is not raw counts.
+        from paste2.helper import glmpca_distance
+        cost = glmpca_distance(a.X, b.X, latent_dim=50, filter=True, verbose=False)
+    else:
+        if "cost" not in cache:
+            cache["cost"] = cdist(a.obsm["X_pca"], b.obsm["X_pca"])
+        cost = cache["cost"]
+    if cost.dtype != np.float64 or not np.isfinite(cost).all() or cost.min() < 0 or cost.max() <= 0:
+        raise ValueError("Invalid PASTE2 feature cost.")
+    info.update(cost_min=float(cost.min()), cost_max=float(cost.max()), emd_calls=0, emd_retries=0)
+    emd = ot.lp.emd
+
+    def checked_emd(p, q, matrix, **kwargs):
+        if matrix.dtype != np.float64 or not np.isfinite(matrix).all():
+            raise ValueError("Invalid inner EMD cost.")
+        info["emd_calls"] += 1
+        plan, log = emd(p, q, matrix, **kwargs)
+        if log["warning"] and "numItermax" in log["warning"]:
+            info["emd_retries"] += 1
+            kwargs["numItermax"] = 2_000_000
+            plan, log = emd(p, q, matrix, **kwargs)
+        if log["warning"]:
+            raise RuntimeError(log["warning"])
+        return plan, log
+
+    # Reuse the identical cost for the package's estimator and final alignment.
+    with patch.object(ot.lp, "emd", checked_emd), patch.object(model_selection, "glmpca_distance", return_value=cost):
+        s = params["s"]
+        if s == "estimated":
+            info["stage"] = "overlap"
+            s = model_selection.select_overlap_fraction(a, b)
+        info.update(s=float(s), stage="alignment")
+        pi = PASTE2.partial_pairwise_align_given_cost_matrix(a, b, cost, s=s)
+    if not np.isclose(pi.sum(), s, atol=1e-6, rtol=0):
+        raise ValueError("PASTE2 did not transport the requested mass.")
+    return pi
+
+
+def _moscot(a, b, params, info):
+    import anndata as ad
+    from moscot.problems.space import AlignmentProblem
+
+    joint = ad.concat({"source": a, "target": b}, label="batch", index_unique="-")
+    problem = AlignmentProblem(adata=joint).prepare(batch_key="batch", joint_attr="X_pca")
+    solution = problem.solve(**params).solutions[("source", "target")]
+    info["converged"] = bool(solution.converged)
+    if not info["converged"]:
+        raise RuntimeError("moscot reported non-convergence.")
+    return np.asarray(solution.transport_matrix)
+
+
+def _stalign(a, b, params, info):
+    from STalign import STalign
+    from scipy.spatial import cKDTree
+    from .hierarchical import fit_weighted_rigid_transform
+
+    x, y = (np.asarray(s.obsm["spatial"], dtype=np.float64) for s in (a, b))
+    if params.get("init") == "mutual_pc":
+        # Infer the initial rigid map from reciprocal fit-PC neighbors only.
+        u, v = a.obsm["X_pca"], b.obsm["X_pca"]
+        j = cKDTree(v).query(u)[1]
+        i = np.flatnonzero(cKDTree(u).query(v)[1][j] == np.arange(len(u)))
+        rotation, shift = fit_weighted_rigid_transform(x[i], y[j[i]])
+        params = dict(L=rotation[::-1, ::-1].copy(), T=shift[::-1].copy(), prefit=False)
+    fit = STalign.align_cells(*x.T, *y.T, draw=False, backend="torch",
+                              device=info.get("device", "cpu"), **params)
+    warped = STalign.transform_points_source_to_target(
+        fit["xv"], fit["v"], fit["A"], x[:, ::-1].copy())
+    warped = np.asarray(warped.detach().cpu())[:, ::-1]
+    # Same row-normalized Gaussian plan as run_stalign.ipynb.
+    d, j = cKDTree(y).query(warped, k=8)
+    sigma = np.median(d[d > 0]) if (d > 0).any() else 1.0
+    info["sigma"] = float(sigma)
+    log_w = -0.5 * (d / max(sigma, 1e-6)) ** 2
+    w = np.exp(log_w - log_w.max(axis=1, keepdims=True))
+    w /= w.sum(axis=1, keepdims=True)
+    return sparse.csr_matrix((w.ravel() / len(x), (np.arange(len(x)).repeat(8), j.ravel())),
+                             shape=(len(x), len(y)))
+
+
+def _raftup(a, b, params, info, cache):
+    import io
+    import re
+    from scipy.spatial.distance import cdist
+    from raftup import _gene_cost_somde as gene
+    from raftup._fsgw_utils_test_sparse import fsgw_mvc_exp_sparse_heap
+    from raftup._recoverfull_new_new_knn import recover_full_mapping_knn
+    import scanpy as sc
+
+    # The targeted panel has fewer genes than the tutorial's 3,000-gene cutoff.
+    # Use all 299 fit genes, already log-normalized by the benchmark loader.
+    if "cost" not in cache:
+        for section in (a, b):
+            sc.pp.scale(section)
+            gene.scanit.tl.spatial_graph(section, method="alpha shape", alpha_n_layer=3,
+                                         knn_n_neighbors=15)
+        cost = gene.iterSliceTrain(a, b, n_h=100, n_epoch=params["n_epoch"], lr=2e-4,
+                                   seed=tuning.TUNING_SEED, device=info.get("device", "cpu"))
+        cache["cost"] = cost.detach().cpu().numpy()
+    cost = cache["cost"]
+    x, y = a.obsm["spatial"], b.obsm["spatial"]
+
+    def landmarks(points, rng):
+        # Max-min sampling as in the MERFISH routine, without plotting dependencies.
+        indices = [rng.integers(len(points))]
+        distances = np.full(len(points), np.inf)
+        for _ in range(63):
+            distances = np.minimum(distances, np.linalg.norm(points - points[indices[-1]], axis=1))
+            indices.append(distances.argmax())
+        return np.asarray(indices)
+
+    rng = np.random.default_rng(tuning.TUNING_SEED)
+    i, j = landmarks(x, rng), landmarks(y, rng)
+    small = cost[np.ix_(i, j)]
+    cutoff = params.get("rho_s", 206)
+    coupling = fsgw_mvc_exp_sparse_heap(
+        cdist(x[i], x[i]), cdist(y[j], y[j]), small / small.max(),
+        gw_cutoff=cutoff, w_cutoff=0.2, seed=tuning.TUNING_SEED, show_progress=False)
+    hard = np.zeros_like(coupling)
+    best = np.argmax(coupling, axis=1)
+    hard[np.arange(len(i)), best] = coupling.max(axis=1)
+    # The pinned recovery function prints its stopping error instead of returning it.
+    log = io.StringIO()
+    tol = params.get("stopthr", 1e-8)
+    with contextlib.redirect_stdout(log):
+        pi = recover_full_mapping_knn(cost, x, y, hard, i, j, k1=10, k2=10,
+                                      thresh_CGW=206, thresh_CCC=0.4, eps=0.01, stopthr=tol)
+    print(log.getvalue(), end="")
+    match = re.search(r"Number of iterations in unot: (\d+), final error: (\S+)", log.getvalue())
+    if not match:
+        raise RuntimeError("Missing RAFT-UP recovery diagnostic.")
+    error = float(match[2])
+    info.update(recovery_iterations=int(match[1]), recovery_error=error, converged=error <= tol)
+    if not info["converged"]:
+        raise RuntimeError("RAFT-UP recovery did not meet its tolerance.")
+    return pi
+
+
+def align(method, a, b, params, info, cache):
+    """Run an adapter with only observable inputs. No donor IDs or scoring maps."""
+    if method == "INCENT":
+        pi, footprint = hierarchical_pairwise_align(
+            a, b, use_gpu=info.get("device") == "cuda", return_footprint=True, **params)
+        if footprint["empty"] or footprint["coarse_fallback"]:
+            raise RuntimeError("Empty footprint or coarse fallback.")
+        return pi
+    if method == "PASTE2":
+        return _paste2(a, b, params, info, cache)
+    if method == "moscot":
+        return _moscot(a, b, params, info)
+    if method == "STalign":
+        return _stalign(a, b, params, info)
+    if method == "RAFT-UP":
+        return _raftup(a, b, params, info, cache)
+    raise ValueError(method)
+
+
+def trial(method, donor, index, full, cache, *, device="cpu", params=None):
+    import torch
+
+    params = SETTINGS[method][index] if params is None else params
+    np.random.seed(tuning.TUNING_SEED)
+    random.seed(tuning.TUNING_SEED)
+    torch.manual_seed(tuning.TUNING_SEED)
+    a, b = tuning.tuning_pair(donor, full=full)
+    result = dict(method=method, donor=donor, setting=index, parameters=params,
+                  full=full, n_source=a.n_obs, n_target=b.n_obs)
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested but is unavailable in the worker.")
+        result["device"] = device
+        torch.cuda.reset_peak_memory_stats()
+    start = time.perf_counter()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("once")
+        try:
+            pi = align(method, a, b, params, result, cache)
+            mass = float(pi.sum())
+            if pi.shape != (a.n_obs, b.n_obs) or not np.isfinite(mass) or mass <= 0:
+                raise ValueError("Invalid plan shape or total mass.")
+            result["mass"] = mass
+            if params.get("cost") != "glmpca":
+                truth = tuning.tuning_pair(donor, truth=True, full=full)
+                scores = foscttm(pi, truth, chunk_size=128)
+                result.update(top1=scores["top1"], foscttm=scores["foscttm"],
+                              matches=scores["n_matched"])
+            result["status"] = "ok"
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            result.update(status="error", error=f"{type(exc).__name__}: {exc}")
+        result["warnings"] = sorted({str(w.message) for w in caught if not
+                                     issubclass(w.category, (DeprecationWarning, FutureWarning, ResourceWarning))})
+    result["seconds"] = round(time.perf_counter() - start, 2)
+    if device == "cuda":
+        result["torch_peak_mib"] = round(torch.cuda.max_memory_allocated() / 2**20, 1)
+    return result
+
+
+def _result_path(method, donor, index, full):
+    stage = "full" if full else "reduced"
+    return LOCAL / f"{method}-{donor}-{stage}-{index}.json"
+
+
+def run(method, donor, indices=None, *, full=False, case=None, device="cpu", params=None):
+    """Isolate the solver, cap its resources and retain failures as trial records."""
+    if indices is None:
+        if full:
+            raise ValueError("Specify the selected setting for the full pilot.")
+        # Run the expensive overlap estimator last, after all fixed masses.
+        indices = [1, 2, 3, 0] if method == "PASTE2" else range(len(SETTINGS[method]))
+    pending = list(indices)
+    if donor not in tuning.TUNING_CROPS or (full and donor != tuning.PILOT_DONOR):
+        raise ValueError("Use a tuning donor and reserve the full pilot for donor 12.")
+    if not pending or len(set(pending)) != len(pending) or any(
+            i not in range(len(SETTINGS[method])) for i in pending):
+        raise ValueError("Expected distinct indices from the method's setting grid.")
+    if (case is None and (device != "cpu" or params is not None)) or (case and len(pending) != 1):
+        raise ValueError("Workstation trials must run separately from the CPU tuning grid.")
+    out_dir = LOCAL / "workstation" if case else LOCAL
+    out_dir.mkdir(parents=True, exist_ok=True)
+    threads = "4" if case else "2"
+    seconds = WORKSTATION_SECONDS if case else TIME_LIMIT
+    memory = WORKSTATION_MIB if case else MEMORY_MIB
+    env = dict(os.environ, NUMBA_CACHE_DIR=str(LOCAL / "numba"), NUMBA_NUM_THREADS=threads,
+               OPENBLAS_NUM_THREADS=threads, MKL_NUM_THREADS=threads,
+               OMP_NUM_THREADS=threads, PYTHONHASHSEED=str(tuning.TUNING_SEED), MPLBACKEND="Agg",
+               JAX_PLATFORMS="cpu", PYTHONUTF8="1", INCENT_DEVICE=device,
+               INCENT_PARAMS=json.dumps(params))
+    if device == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    else:
+        env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    rows = []
+    while pending:
+        stage = "full" if full else "reduced"
+        cmd = [sys.executable, "-m", "src.pilot", method, str(donor), stage, *map(str, pending)]
+        name = f"{method}-{donor}-{case or stage}-" + "_".join(map(str, pending))
+        progress = out_dir / f"{name}.jsonl"
+        with (out_dir / f"{name}.log").open("a", encoding="utf8") as log, progress.open("w") as out:
+            proc = subprocess.Popen(cmd, env=env, cwd=ROOT, stdout=out, stderr=log)
+            worker = psutil.Process(proc.pid)
+            start, peak, private = time.monotonic(), 0, 0
+            launched = start
+            written = 0
+            reason = ""
+            while proc.poll() is None:
+                try:
+                    mem = worker.memory_info()
+                except psutil.NoSuchProcess:
+                    break
+                if progress.stat().st_size != written:
+                    written = progress.stat().st_size
+                    start = time.monotonic()
+                peak = max(peak, getattr(mem, "peak_wset", mem.rss) / 2**20)
+                # On Windows the working set can shrink under paging pressure.
+                private = max(private, getattr(mem, "private", 0) / 2**20)
+                if max(peak, private) > memory:
+                    reason = "memory_limit"
+                elif time.monotonic() - start > seconds:
+                    reason = "timeout"
+                if reason:
+                    proc.kill()
+                    break
+                time.sleep(0.2)
+            proc.wait()
+        for line in progress.read_text(encoding="utf8").splitlines():
+            if not line.startswith("RESULT "):
+                continue
+            row = json.loads(line[7:])
+            if row["setting"] != pending.pop(0):
+                raise RuntimeError("Unexpected worker result.")
+            rows.append(row)
+        if pending:
+            index = pending.pop(0)
+            rows.append(dict(method=method, donor=donor, setting=index, full=full,
+                             parameters=params if params is not None else SETTINGS[method][index],
+                             status=reason or "worker_error",
+                             peak_mib=round(peak, 1), private_mib=round(private, 1),
+                             seconds=round(time.monotonic() - start, 2)))
+        if case:
+            # Linux exposes current RSS, so include the parent's peak samples.
+            rows[0]["peak_mib"] = max(rows[0]["peak_mib"], round(peak, 1))
+            rows[0].update(wall_seconds=round(time.monotonic() - launched, 2),
+                           device=device, case=case, memory_limit_mib=memory, time_limit_s=seconds)
+            return rows
+        for row in rows:
+            path = _result_path(method, donor, row["setting"], full)
+            path.write_text(json.dumps(row, indent=2, allow_nan=False), encoding="utf8")
+    return rows
+
+
+def _read(method, donor, index, full=False):
+    path = _result_path(method, donor, index, full)
+    row = json.loads(path.read_text(encoding="utf8"))
+    expected = dict(method=method, donor=donor, setting=index, full=full,
+                    parameters=SETTINGS[method][index])
+    if any(row[key] != value for key, value in expected.items()):
+        raise ValueError(f"Stale trial in {path}")
+    if row.get("converged") is False:
+        row["status"] = "non_convergence"
+    if row["status"] == "ok":
+        if not all(0 <= row[key] <= 1 for key in ("top1", "foscttm")) or row["matches"] <= 0:
+            raise ValueError(f"Invalid scores in {path}")
+        if not full and (row["n_source"], row["n_target"]) != (tuning.TUNING_SIZE,) * 2:
+            raise ValueError(f"Wrong crop size in {path}")
+    row["parameters"] = json.dumps(row["parameters"], sort_keys=True)
+    row["warnings"] = " | ".join(row.get("warnings", []))
+    return row
+
+
+def reduced_trials(method):
+    """Require a record, including explicit failures, for every donor and setting."""
+    return pd.DataFrame([_read(method, donor, i) for donor in tuning.TUNING_CROPS
+                         for i in range(len(SETTINGS[method]))])
+
+
+def select_settings(results):
+    """Maximize equal-donor top-1. Ties go to the earliest complete setting."""
+    records = []
+    for method in SETTINGS:
+        trials = results[(results.method == method) & ~results.full]
+        for index, params in enumerate(SETTINGS[method]):
+            group = trials[trials.setting == index]
+            if sorted(group.donor) != sorted(tuning.TUNING_CROPS) or not all(
+                    json.loads(p) == params for p in group.parameters):
+                raise ValueError(f"Missing, duplicate or stale trials for {method} setting {index}")
+            ok = group.status == "ok"
+            if ok.any() and not group.loc[ok, "top1"].between(0, 1).all():
+                raise ValueError("Every completed trial needs a valid top-1 score.")
+            records.append(dict(method=method, setting=index, parameters=group.parameters.iloc[0],
+                                completed=int(ok.sum()), mean_top1=group.top1.mean() if ok.all() else np.nan))
+    grid = pd.DataFrame(records)
+    grid["selected"] = False
+    winners = grid.dropna(subset=["mean_top1"]).groupby("method").mean_top1.idxmax()
+    grid.loc[winners, "selected"] = True
+    return grid
+
+
+def freeze():
+    """Publish reduced trials and the single full pilot per selected method together."""
+    reduced = pd.concat([reduced_trials(m) for m in SETTINGS], ignore_index=True)
+    grid = select_settings(reduced)
+    rows = []
+    for method in SETTINGS:
+        trials = reduced[reduced.method == method].copy()
+        choice = grid.loc[(grid.method == method) & grid.selected, "setting"]
+        trials["selected"] = trials.setting.isin(choice)
+        rows.extend(trials.to_dict("records"))
+        if len(choice):
+            full = _read(method, tuning.PILOT_DONOR, int(choice.iloc[0]), full=True)
+            rows.append(dict(full, selected=True))
+    results = pd.DataFrame(rows)
+    # A killed worker cannot emit dimensions. Recover them from the input,
+    # keeping every score and solver diagnostic missing for interrupted runs.
+    for donor, full in results[["donor", "full"]].drop_duplicates().itertuples(index=False):
+        sizes = tuning.crop_sizes(donor, full=full)
+        keep = (results.donor == donor) & (results.full == full)
+        for key, value in sizes.items():
+            if results.loc[keep, key].dropna().ne(value).any():
+                raise ValueError(f"Unexpected {key} for donor {donor}")
+            results.loc[keep, key] = value
+    counts = ("n_source", "n_target", "matches", "emd_calls", "emd_retries", "recovery_iterations")
+    results = results.astype({k: "Int64" for k in counts if k in results})
+    results.to_csv(RESULTS, index=False, lineterminator="\n")
+    return results
+
+
+def _add_packages(method):
+    # Each worker sees only its own optional packages. Normal installations also work.
+    paths = ["libs", "transport-libs"]
+    if method == "moscot":
+        paths.insert(0, "moscot-libs")
+    elif method == "STalign":
+        paths.append("STalign")
+    elif method == "RAFT-UP":
+        paths.extend(["raftup_repo/src", "SCAN-IT"])
+    sys.path[:0] = [str(LOCAL / p) for p in paths if (LOCAL / p).is_dir()]
+
+
+def _workstation_jobs():
+    """Use the original choices without running a new selection or altering the grid."""
+    frozen = pd.read_csv(RESULTS)
+    full = frozen[frozen.full & frozen.selected]
+    if sorted(full.method) != sorted(SETTINGS) or not full.donor.eq(tuning.PILOT_DONOR).all():
+        raise ValueError("Expected one frozen full pilot per method on donor 12.")
+    for row in full.itertuples():
+        params = json.loads(row.parameters)
+        if params != SETTINGS[row.method][row.setting]:
+            raise ValueError(f"The grid no longer matches the frozen {row.method} settings.")
+        yield "full", row.method, row.donor, row.setting, params
+    # These reduced retries are diagnostics only. Never include them in select_settings.
+    for donor in (1, 12):
+        yield "overlap", "PASTE2", donor, 0, {"s": "estimated"}
+    yield "glmpca", "PASTE2", 1, 1, {"s": 0.25, "cost": "glmpca"}
+    yield "training", "RAFT-UP", 1, 2, {"n_epoch": 3500, "stopthr": 1e-6}
+
+
+def _check_workstation(cpu):
+    import torch
+
+    os.environ["NUMBA_CACHE_DIR"] = str(LOCAL / "numba")
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    for method in ("moscot", "STalign", "RAFT-UP"):
+        _add_packages(method)
+    from moscot.problems.space import AlignmentProblem
+    from paste2 import PASTE2, model_selection
+    from STalign import STalign
+    from raftup import _gene_cost_somde, _fsgw_utils_test_sparse, _recoverfull_new_new_knn
+
+    if not cpu:
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA unavailable. Check the NVIDIA driver and PyTorch installation.")
+        x = torch.ones((8, 8), device="cuda")
+        (x @ x).sum().item()
+        print("CUDA check passed:", torch.cuda.get_device_name())
+    for donor in tuning.TUNING_CROPS:
+        a, b = tuning.tuning_pair(donor)
+        if a.shape != (1000, 299) or b.shape != (1000, 299):
+            raise ValueError(f"Unexpected tuning inputs for donor {donor}")
+    if tuning.crop_sizes(12, full=True) != dict(n_source=9979, n_target=8257, matches=4559):
+        raise ValueError("The full pilot does not match the original tuning pair.")
+    print("All five methods and three tuning crops are available.")
+
+
+def workstation():
+    """Repeat the five full pilots and optional diagnostics without rewriting CPU results."""
+    import torch
+
+    parser = argparse.ArgumentParser(prog="python -m src.pilot workstation")
+    parser.add_argument("stage", choices=["check", "full", "diagnostics", "verify"])
+    parser.add_argument("--cpu", action="store_true", help="Use CPU for every method.")
+    parser.add_argument("--retry-failed", action="store_true", help="Keep previous attempts and retry failures.")
+    args = parser.parse_args(sys.argv[2:])
+    jobs = list(_workstation_jobs())
+    if args.stage == "check":
+        _check_workstation(args.cpu)
+        return
+
+    rows = []
+    if WORKSTATION_RESULTS.exists():
+        rows = pd.read_csv(WORKSTATION_RESULTS, keep_default_na=False).to_dict("records")
+    if args.stage != "verify":
+        _check_workstation(args.cpu)
+    for case, method, donor, index, params in jobs:
+        if args.stage != "verify" and (case == "full") != (args.stage == "full"):
+            continue
+        prior = [r for r in rows if (r["case"], r["method"], r["donor"]) == (case, method, donor)]
+        if prior:
+            row = prior[-1]
+            if json.loads(row["parameters"]) != params or row["setting"] != index:
+                raise ValueError(f"Stale workstation record for {case} {method} {donor}.")
+        if args.stage == "verify":
+            if not prior:
+                raise ValueError(f"Missing {case} {method} donor {donor}.")
+            if row["status"] == "ok" and case != "glmpca":
+                if not all(0 <= float(row[k]) <= 1 for k in ("top1", "foscttm")):
+                    raise ValueError(f"Invalid scores for {method}.")
+            print(case, method, donor, row["device"], row["status"], row.get("top1", ""))
+            continue
+        if prior and (not args.retry_failed or row["status"] == "ok"):
+            print("Already recorded:", case, method, donor, row["status"])
+            continue
+        device = "cuda" if not args.cpu and method in CUDA_METHODS else "cpu"
+        print("Running", case, method, "donor", donor, "on", device, flush=True)
+        row, = run(method, donor, [index], full=case == "full", case=case, device=device, params=params)
+        if row.get("converged") is False:
+            row["status"] = "non_convergence"
+        row.update(tuning.crop_sizes(donor, full=case == "full"))
+        row.update(attempt=len(prior) + 1, parameters=json.dumps(params, sort_keys=True),
+                   torch_version=str(torch.__version__), python=platform.python_version(),
+                   system=platform.system(), cpu=platform.processor(),
+                   ram_gib=round(psutil.virtual_memory().total / 2**30, 1))
+        if device == "cuda":
+            gpu = torch.cuda.get_device_properties(0)
+            row.update(gpu=gpu.name, vram_gib=round(gpu.total_memory / 2**30, 1),
+                       cuda_version=torch.version.cuda)
+        rows.append(row)
+        tmp = WORKSTATION_RESULTS.with_suffix(".tmp")
+        pd.DataFrame(rows).to_csv(tmp, index=False, lineterminator="\n")
+        tmp.replace(WORKSTATION_RESULTS)
+        print(row["status"], row.get("error", ""), flush=True)
+    print("Workstation report:", WORKSTATION_RESULTS)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["workstation"]:
+        workstation()
+        raise SystemExit(0)
+    method, donor, size, *indices = sys.argv[1:]
+    _add_packages(method)
+    cache = {}
+    for index in indices:
+        print(f"Starting {method} {donor} {size} {index}", file=sys.stderr, flush=True)
+        with contextlib.redirect_stdout(sys.stderr):
+            result = trial(method, int(donor), int(index), size == "full", cache=cache,
+                           device=os.environ.get("INCENT_DEVICE", "cpu"),
+                           params=json.loads(os.environ.get("INCENT_PARAMS", "null")))
+        mem = psutil.Process().memory_info()
+        result["peak_mib"] = round(getattr(mem, "peak_wset", mem.rss) / 2**20, 1)
+        print("RESULT " + json.dumps(result, allow_nan=False), flush=True)

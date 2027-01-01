@@ -19,9 +19,9 @@
 
 ## 4. Pilot the methods and freeze the settings
 
-- [ ] **09** In [tune-hyperparameter.ipynb](scripts/tune-hyperparameter.ipynb), reuse the [crop generator](src/synthesize.py) on donors 1, 3 and 12 with the 299 fitting genes. Give every method the same crops and up to four settings including defaults. Select by mean top-1 recovery across donors. Keep test overlap, matches and evaluation genes hidden.
-- [ ] **10** Both [PASTE2 attempts](scripts/run-paste2.ipynb) hit the inner EMD limit of 1,000,000 iterations. On 1,000 cells per side, test estimated overlap and fixed `s` of 0.25, 0.50 and 0.75 in float64. Check costs, warnings and transported mass. If needed, increase the inner limit or dummy count where supported, then try [PASTE3's PASTE2 implementation](https://raphael-group.github.io/paste3/notebooks/paste2_tutorial.html).
-- [ ] **11** Pilot each selected setting on a full tuning pair. Freeze versions, inputs, seeds, parameters, scoring rules and resource limits in the [benchmark guide](merfish_benchmark/README.md) before testing. If only smaller runs work, compare methods separately on identical subsets with recomputed matches and masks.
+- [x] **09** [Tuned five methods](scripts/tune-hyperparameter.ipynb) on the same [crops](src/synthesize.py) from donors 1, 3 and 12 with 299 fitting genes. Of [54 reduced trials](merfish_benchmark/tuning_results.csv), 42 passed. Selected by mean top-1 across three successful donors. Documented the PASTE2 cost change, STalign initialization and RAFT-UP training and tolerance limits. Kept test data and evaluation genes out of tuning.
+- [x] **10** [Checked PASTE2](scripts/run-paste2.ipynb) in float64 on 1,000 cells per side using the shared PC cost after GLM-PCA timed out. All nine fixed-mass runs passed. Estimated overlap finished on donor 3 and timed out on donors 1 and 12. The ten completed runs passed the cost and mass checks without an EMD retry. The [full-size limitation](merfish_benchmark/README.md#tuning-and-full-pilot) remains.
+- [x] **11** [Froze settings and limits](merfish_benchmark/README.md#tuning-and-full-pilot) and piloted each choice on full donor 12. INCENT, PASTE2 and RAFT-UP reached the memory limit. moscot timed out. STalign finished with 0% top-1. Use [identical reduced samples](merfish_benchmark/README.md#reduced-comparisons) for the five-method comparison and report full-size results separately.
 
 ## 5. Compare methods and isolate each contribution in mouse data
 
