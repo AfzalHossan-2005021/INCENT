@@ -300,7 +300,7 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
     pending = list(indices)
     registration = method == "INCENT" and case in ("original", "corrected")
     if pair_id is not None:
-        baseline = method == "PASTE2" and case == "frozen"
+        baseline = method in ("PASTE2", "moscot") and case == "frozen"
         if not (registration or baseline) or not full or (donor, pair_id) not in _simulation_pairs():
             raise ValueError("Expected a full simulation test pair.")
     elif donor not in tuning.TUNING_CROPS or (full and donor != tuning.PILOT_DONOR and not registration):
@@ -597,23 +597,28 @@ def _simulation_pairs(*, focused=None):
             for r in pairs.itertuples()}
 
 
-def paste2_simulations():
-    """Run the selected PASTE2 baseline without using the test overlap as an input."""
-    parser = argparse.ArgumentParser(prog="python -m src.pilot paste2")
+def baseline_simulations(method):
+    """Run a frozen CPU baseline on the same simulation pairs as INCENT."""
+    parser = argparse.ArgumentParser(prog=f"python -m src.pilot {method.lower()}")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--focused", action="store_true", help="Run the nine seed-0 standard pairs.")
     mode.add_argument("--remaining", action="store_true", help="Run the other 36 pairs.")
     args = parser.parse_args(sys.argv[2:])
     _, _, _, index, params = next(job for job in _workstation_jobs()
-                                  if job[:2] == ("full", "PASTE2"))
+                                  if job[:2] == ("full", method))
     os.environ["NUMBA_CACHE_DIR"] = str(LOCAL / "numba")
-    _add_packages("PASTE2")
-    from paste2 import PASTE2, model_selection  # Check installation before launching workers.
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    _add_packages(method)
+    # Check the selected installation before launching any workers.
+    if method == "moscot":
+        from moscot.problems.space import AlignmentProblem
+    else:
+        from paste2 import PASTE2, model_selection
 
     pairs = _simulation_pairs(focused=args.focused)
     stage = "focused" if args.focused else "remaining"
-    path = RESULTS.with_name(f"paste2_{stage}_cpu.csv")
-    _run_comparisons("PASTE2", index, {"frozen": params}, pairs, path, "cpu", full=True, resume=True)
+    path = RESULTS.with_name(f"{method.lower()}_{stage}_cpu.csv")
+    _run_comparisons(method, index, {"frozen": params}, pairs, path, "cpu", full=True, resume=True)
 
 
 def registration():
@@ -771,8 +776,8 @@ def workstation():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["paste2"]:
-        paste2_simulations()
+    if sys.argv[1:2] in (["paste2"], ["moscot"]):
+        baseline_simulations("PASTE2" if sys.argv[1] == "paste2" else "moscot")
         raise SystemExit(0)
     if sys.argv[1:] == ["donor11"]:
         donor11_masks()

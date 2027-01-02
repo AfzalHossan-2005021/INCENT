@@ -328,7 +328,22 @@ On donor 2, seed 1, both warped runs retained 0 of 7,463 true pairs despite none
 
 ### PASTE2 simulation comparison
 
-Run the nine focused pairs first on the 64 GB workstation with the existing Phase 4 environment and Phase 5 inputs. Use the [frozen PASTE2 setting](tuning_results.csv) of `s=0.75` for every pair, including the 25% and 50% crops. The true overlap is reserved for scoring. Use float64 distances on the shared 50 fitting PCs and the existing checked EMD adapter.
+All [nine focused PASTE2 runs](paste2_focused_cpu.csv) completed on CPU. Each used the [frozen setting](tuning_results.csv) of `s=0.75` and float64 Euclidean distances on the shared 50 fitting PCs. The true overlap was reserved for scoring. All nine transported the requested mass within 10⁻⁶. Of 132 inner EMD calls, one needed a retry (donor 2, 50% overlap). The first attempt hit 1,000,000 iterations. The [adapter](../src/pilot.py) repeated the solve with a 2,000,000 limit and would have rejected an unresolved warning. The report retains the first warning. We included the successful run.
+
+The table compares the same nine [seed-0 pairs](registration_focused_cuda.csv) with equal weight per pair. Within each overlap level the mean covers three donors. Higher top-1 and lower cFOSCTTM indicate better recovery.
+
+| Overlap | Original INCENT top-1 | Corrected INCENT top-1 | PASTE2 top-1 | Original cFOSCTTM | Corrected cFOSCTTM | PASTE2 cFOSCTTM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 25% | 62.20% | 94.17% | 93.00% | 0.1843 | 0.0206 | 0.0191 |
+| 50% | 90.92% | 93.93% | 93.78% | 0.0370 | 0.0235 | 0.0215 |
+| 75% | 87.29% | 93.48% | 94.51% | 0.0548 | 0.0197 | 0.0242 |
+| All | 80.14% | 93.86% | 93.76% | 0.0920 | 0.0213 | 0.0216 |
+
+Corrected INCENT averaged 0.095 percentage points higher top-1 than PASTE2 using unrounded scores. PASTE2 had higher top-1 on six pairs, including all three at 75% overlap. Corrected INCENT had lower cFOSCTTM on six pairs. Mean top-1 differences (corrected INCENT minus PASTE2) were +0.27 points for donor 8, +1.84 for donor 10 and −1.83 for donor 2. With three parent sections and one seed, these data support no general superiority claim.
+
+PASTE2 took 2 h 37 min in total and peaked at 19,895 MiB process memory. Each worker has 48 GiB and one hour per pair. CPU and CUDA timings use different hardware. These results apply to the fixed-mass PC-cost configuration. They do not establish convergence for automatic overlap estimation or GLM-PCA.
+
+To reproduce the focused comparison, use the existing Phase 4 environment and extracted Phase 5 inputs on the 64 GB workstation.
 
 ```bash
 git pull --ff-only
@@ -336,7 +351,56 @@ source .venv/bin/activate
 python -m src.pilot paste2 --focused
 ```
 
-Return `merfish_benchmark/paste2_focused_cpu.csv`, including any failures. The worker uses CPU, with 48 GiB and one hour per pair. Repeat the last command after an interruption to run missing pairs. Review completion, transported mass, EMD retries and paired recovery against both INCENT variants before running `python -m src.pilot paste2 --remaining` for the other 36 pairs. CPU and CUDA timings use different hardware.
+For the other 36 pairs, use the same environment and settings.
+
+```bash
+source .venv/bin/activate
+python -m src.pilot paste2 --remaining
+```
+
+Repeat the last command after an interruption to run missing pairs. It preserves recorded timeouts. The original remaining report still returns a nonzero exit status because the retries are separate.
+
+### PASTE2 results across all 45 simulations
+
+PASTE2 finished 43/45 pairs within one hour each, including [all nine focused pairs](paste2_focused_cpu.csv) and [34 of the remaining 36](paste2_remaining_cpu.csv). The two timeouts were donor 2 at 25% overlap, seeds 1 and 2. We repeated just these pairs with a three-hour limit and unchanged solver settings. The [two retries](paste2_timeout_retries.csv) finished in 64.7 and 75.7 minutes. All 45 completed plans transported mass 0.75 within 10⁻⁶. Across those plans the adapter recorded 605 inner EMD calls and one additional EMD attempt, the successful retry described above.
+
+The [paired table](paste2_paired.csv) retains both attempts for the two timeouts. The first row below compares all methods on the same 43 cases completed within the original budget. The other rows use the completed PASTE2 score for each pair, including retries. Each pair contributes once per method. Positive top-1 differences in the CSV favor the named INCENT variant. Negative cFOSCTTM differences favor that variant.
+
+| Cases | Original INCENT top-1 | Corrected INCENT top-1 | PASTE2 top-1 | Original cFOSCTTM | Corrected cFOSCTTM | PASTE2 cFOSCTTM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Within one hour, 43 | 72.86% | 88.99% | 94.09% | 0.1279 | 0.0465 | 0.0202 |
+| All 45, including retries | 71.35% | 89.18% | 94.11% | 0.1357 | 0.0458 | 0.0202 |
+| Standard, all 27 | 69.52% | 94.07% | 94.32% | 0.1446 | 0.0218 | 0.0202 |
+| Standard 25%, 9 | 51.40% | 94.38% | 93.76% | 0.2331 | 0.0218 | 0.0200 |
+| Standard 50%, 9 | 77.56% | 94.02% | 94.18% | 0.1072 | 0.0240 | 0.0195 |
+| Standard 75%, 9 | 79.60% | 93.82% | 95.01% | 0.0933 | 0.0196 | 0.0212 |
+| Astrocyte depletion, 9 | 78.20% | 94.51% | 94.23% | 0.1018 | 0.0169 | 0.0179 |
+| Strong warp, 9 | 69.97% | 69.17% | 93.38% | 0.1430 | 0.1468 | 0.0223 |
+
+PASTE2 had higher top-1 than corrected INCENT on 32/45 pairs, including all nine strong warps. Its mean advantage was 0.24 percentage points on standard crops and 24.21 points under strong warp, using unrounded scores. Relative to each donor and seed's standard 50% crop, strong warps reduced top-1 by 0.79 points for PASTE2 and 24.85 for corrected INCENT. Astrocyte depletion changed the same scores by +0.06 and +0.49 points.
+
+| Group, 15 pairs each | Original INCENT top-1 | Corrected INCENT top-1 | PASTE2 top-1 |
+| --- | ---: | ---: | ---: |
+| Donor 8 | 70.90% | 92.43% | 94.25% |
+| Donor 10 | 79.77% | 93.20% | 93.71% |
+| Donor 2 | 63.37% | 81.92% | 94.37% |
+| Seed 0 | 80.98% | 92.06% | 93.48% |
+| Seed 1 | 67.76% | 87.07% | 94.53% |
+| Seed 2 | 65.29% | 88.42% | 94.33% |
+
+These are descriptive comparisons on three parent sections. Keep the strong-warp failures visible. Preserve the frozen settings for the remaining baselines.
+
+### moscot simulation comparison
+
+Use the existing CPU adapter and the balanced defaults selected in Phase 4. The worker loads each full pair, supplies the shared fitting PCs, and checks the solver's convergence flag before scoring. Use the same 48 GiB and one-hour limits as the initial PASTE2 runs.
+
+```bash
+git pull --ff-only
+source .venv/bin/activate
+python -m src.pilot moscot --focused
+```
+
+Return `merfish_benchmark/moscot_focused_cpu.csv` with all nine attempts. Repeat the last command to resume missing attempts. Review convergence, mass, recovery and timeouts before running `python -m src.pilot moscot --remaining` on the other 36 pairs.
 
 ### Donor 11 hemisphere imbalance
 
