@@ -400,7 +400,16 @@ source .venv/bin/activate
 python -m src.pilot moscot --focused
 ```
 
-Return `merfish_benchmark/moscot_focused_cpu.csv` with all nine attempts. Repeat the last command to resume missing attempts. Review convergence, mass, recovery and timeouts before running `python -m src.pilot moscot --remaining` on the other 36 pairs.
+The initial `merfish_benchmark/moscot_focused_cpu.csv` contains nine `worker_error` records. The command parser treated the internal worker invocation as a new public moscot command. The workers exited before fitting. These attempts provide no recovery scores or evidence about solver convergence. The runner now uses a separate internal worker command.
+
+For this recovery, leave the original CSV in place on Ubuntu. After pulling the fix, run
+
+```bash
+source .venv/bin/activate
+python -m src.pilot moscot --focused --retry-workers
+```
+
+This selects only the original `worker_error` rows and writes `merfish_benchmark/moscot_focused_cpu_retries.csv`. Repeat the same command after an interruption to resume missing retries. Preserve both files. If a worker fails again, the retry report includes its exit code and log path. Review convergence, mass, recovery and resource limits before running the other 36 pairs.
 
 ### Donor 11 hemisphere imbalance
 

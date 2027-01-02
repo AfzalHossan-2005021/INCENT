@@ -327,7 +327,8 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
     rows = []
     while pending:
         stage = "full" if full else "reduced"
-        cmd = [sys.executable, "-m", "src.pilot", method, str(donor), stage, *map(str, pending)]
+        # A method name (notably "moscot") can also be a public subcommand.
+        cmd = [sys.executable, "-m", "src.pilot", "_worker", method, str(donor), stage, *map(str, pending)]
         name = f"{method}-{pair_id or donor}-{case or stage}-" + "_".join(map(str, pending))
         progress = out_dir / f"{name}.jsonl"
         with (out_dir / f"{name}.log").open("a", encoding="utf8") as log, progress.open("w") as out:
@@ -371,6 +372,9 @@ def run(method, donor, indices=None, *, full=False, case=None, device="cpu", par
                              status=reason or "worker_error",
                              peak_mib=round(peak, 1), private_mib=round(private, 1),
                              seconds=round(time.monotonic() - start, 2)))
+            if not reason:
+                log_path = (out_dir / f"{name}.log").relative_to(ROOT)
+                rows[-1]["error"] = f"Worker exited with code {proc.returncode} without a result. See {log_path}"
         if case:
             if pair_id is not None:
                 rows[0]["pair_id"] = pair_id
@@ -603,6 +607,8 @@ def baseline_simulations(method):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--focused", action="store_true", help="Run the nine seed-0 standard pairs.")
     mode.add_argument("--remaining", action="store_true", help="Run the other 36 pairs.")
+    parser.add_argument("--retry-workers", action="store_true",
+                        help="Retry only worker_error rows and save a separate report.")
     args = parser.parse_args(sys.argv[2:])
     _, _, _, index, params = next(job for job in _workstation_jobs()
                                   if job[:2] == ("full", method))
@@ -618,6 +624,21 @@ def baseline_simulations(method):
     pairs = _simulation_pairs(focused=args.focused)
     stage = "focused" if args.focused else "remaining"
     path = RESULTS.with_name(f"{method.lower()}_{stage}_cpu.csv")
+    if args.retry_workers:
+        if not path.is_file():
+            parser.error(f"Missing original report: {path}")
+        previous = pd.read_csv(path)
+        failed = previous[previous.status == "worker_error"]
+        if failed.empty:
+            print("No worker errors to retry.")
+            return
+        keys = set(zip(failed.donor, failed.pair_id))
+        if (not keys.issubset(pairs) or previous.pair_id.duplicated().any()
+                or any(r.method != method or r.case != "frozen" or r.setting != index
+                       or json.loads(r.parameters) != params for r in failed.itertuples())):
+            parser.error(f"Unexpected or duplicate worker records in {path}.")
+        pairs = {k: v for k, v in pairs.items() if k in keys}
+        path = path.with_name(f"{path.stem}_retries.csv")
     _run_comparisons(method, index, {"frozen": params}, pairs, path, "cpu", full=True, resume=True)
 
 
@@ -788,7 +809,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["workstation"]:
         workstation()
         raise SystemExit(0)
-    method, donor, size, *indices = sys.argv[1:]
+    if sys.argv[1:2] != ["_worker"]:
+        raise SystemExit("Expected a public pilot subcommand or _worker.")
+    method, donor, size, *indices = sys.argv[2:]
     _add_packages(method)
     cache = {}
     for index in indices:
